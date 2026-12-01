@@ -1,0 +1,860 @@
+// IssueChat 문의 창 — 앱에 이 파일 하나를 넣고 한 줄로 엽니다. (iOS 15+, UIKit·SwiftUI 둘 다)
+//
+//   Issuecat.configure(installKey: "INSTALL_KEY")      // 앱이 켜질 때 한 번
+//   Issuecat.open()                                     // 「문의하기」 단추에서
+//
+// 화면(첫 화면·문의하기·문제 신고하기, 서비스 이름·색, 지난 문의, 답장)은 IssueChat이 웹에서 그대로 줍니다 — 운영 화면에서 바꾸면 앱을 다시 내지 않아도 바뀝니다.
+// 이 파일은 그 화면을 화면 전체 웹뷰로 띄우고, 앱 화면 그림·대화 열쇠·안 읽은 답 수·푸시 토큰·망이 끊겨 못 보낸 문의만 주고받습니다.
+// 사진 붙이기: 화면의 클립 단추를 누르면 이 파일이 iOS 사진 고르기(PHPickerViewController — 앱 권한이 필요 없음)를 띄웁니다. 한 번에 10장까지.
+//   「사진 찍기」 줄은 앱 Info.plist에 NSCameraUsageDescription이 있을 때만 보입니다 — 없으면 그 줄이 없어 앱이 닫히지 않습니다(따로 할 일 없음).
+//   웹뷰 기본 고르기는 쓰지 않습니다: 그 메뉴는 카메라 허락 글을 보지 않고 「사진 찍기」를 넣어, 글이 없는 앱에서 누르면 iOS가 앱을 닫습니다.
+// 받는 곳: https://issuecat.com/sdk/Issuecat.swift · 안내: https://issuecat.com/install/mobile/ios.md
+// 보낼 곳: configure에 baseURL을 빼면 IssueChat 운영 주소(https://issuecat.com)로 보냅니다 — 시험 서버·자기 서버를 쓰면 baseURL을 꼭 적으세요(위 주소들도 운영 주소 기준).
+// 이용 기록(IssuecatUsage.swift)도 넣었다면 Issuecat.identify·Issuecat.reset 한 번으로 그쪽도 같이 바뀝니다.
+// 옛 이름 Cuelen: 앞 판 Cuelen.swift를 이 파일로 바꿔 넣으면 앱의 Cuelen.configure·Cuelen.open 같은 코드는 고치지 않아도 그대로 돕니다(맨 아래 「옛 코드 호환」).
+// 옛 파일(Cuelen.swift)은 지워요 — 같이 두면 Xcode가 「ambiguous」·「invalid redeclaration」으로 멈춰요.
+// Swift 5·6 언어 모드 둘 다 됩니다. 공개 함수는 어느 스레드에서 불러도 되고, 안에서는 화면 스레드(MainActor)에서만 일합니다.
+import CryptoKit
+import Foundation
+import PhotosUI
+import Security
+import UIKit
+import WebKit
+
+public enum Issuecat {
+    public static let version = "1.1.0"
+
+    // MARK: 공개 API
+
+    /// 설치키와 주소. 앱이 켜질 때 한 번. app은 운영 화면 「받은 곳」에 보일 앱 이름표(없으면 번들 id).
+    /// capture: false면 문의에 앱 화면 그림을 싣지 않고 화면의 「지금 화면」 줄도 감춥니다(자기 창이 없는 앱 등). 사진 붙이기는 그대로.
+    /// test: true면 이 앱이 보내는 문의가 신고함에 「시험」으로 들어갑니다 — 운영자 알림·손님 숫자에 안 섞입니다. 설치를 확인하는 동안만 켜고 내놓을 판에서는 뺍니다(예: #if DEBUG).
+    /// 이용 기록(IssuecatUsage.swift)도 넣었다면 그쪽 행동·녹화도 같이 시험 기록으로 갑니다(check의 test).
+    /// accent: 문의 창 강조색(앱 색, 예 "#0b6ef6"). accentDark: 어두운 화면에서만 쓸 색. 안 주면 운영 화면 서비스 설정의 색입니다.
+    /// locale: 창의 말("ko"·"en"). 안 주면 앱이 지금 쓰는 말(Bundle.main.preferredLocalizations — 앱에 그 말의 지역화가 있어야 고릅니다).
+    ///   글만 한국어이고 지역화(ko.lproj)가 없는 앱은 영어로 고를 수 있으니 locale: "ko"를 줍니다.
+    public static func configure(installKey: String, baseURL: URL = URL(string: "https://issuecat.com")!, app: String? = nil, capture: Bool = true, test: Bool = false, accent: String? = nil, accentDark: String? = nil, locale: String? = nil) {
+        onMain {
+            state.installKey = installKey
+            state.baseURL = baseURL
+            state.app = app ?? Bundle.main.bundleIdentifier
+            state.capture = capture
+            state.test = test
+            state.accent = accent
+            state.accentDark = accentDark
+            state.locale = locale
+            // 이용 기록(IssuecatUsage.swift)에 시험 표시를 알린다 — 이 실행의 pid와 함께(지난 실행 값은 그쪽이 안 집는다)
+            UserDefaults.standard.set(["on": test, "pid": Int(ProcessInfo.processInfo.processIdentifier)], forKey: Issuecat.Old.testKey)
+            state.startForegroundWatch()
+            state.carryAnon()   // configure 전에 identify한 사람
+            state.syncPerson()
+            state.flushOutbox()
+        }
+    }
+
+    /// 손님 정보(선택) — 운영 화면 「신고자」에 보입니다. 로그아웃은 reset().
+    /// 이용 기록(IssuecatUsage.swift)을 같은 앱에 넣었으면 그쪽 identify도 같이 됩니다 — 따로 안 불러도 됩니다(둘 다 불러도 한 번만 셉니다).
+    /// 대화 열쇠는 사람마다 따로 둡니다 — 로그아웃(reset)을 못 부른 채(세션 만료 등) 다른 사람이 identify돼도 그 사람 것만 보입니다.
+    /// 로그인 전에 보낸 문의는 identify한 사람의 것으로 이어집니다(지난 문의·새 답 수·운영 화면 신고자).
+    /// hash(선택): 내 서버가 서비스 비밀 키로 만든 확인 값(HMAC-SHA256(id)의 16진수). 주면 그 사람이 다른 기기(웹·다른 폰·데스크톱)에서 보낸 문의도
+    ///   이 기기의 지난 문의·새 답 수에 이어집니다. 비밀 키는 앱에 넣지 않습니다 — 로그인할 때 내 서버에서 받은 값을 그대로 넘깁니다.
+    public static func identify(id: String, name: String? = nil, email: String? = nil, hash: String? = nil) {
+        onMain {
+            let changed = state.user?["id"] != id
+            state.user = ["id": id, "name": name, "email": email, "hash": hash].compactMapValues { $0 }
+            state.carryAnon()
+            state.syncPerson()
+            let saved = state.allThreads().map { ["reportId": $0.reportId, "threadKey": $0.threadKey] }
+            state.screen?.send(["type": "config", "user": state.user ?? [:], "context": state.contextJSON(), "threads": saved])
+            state.announceUser()
+            if changed { state.refreshUnread() }
+        }
+    }
+
+    /// 로그아웃 때: 손님 정보·이 기기의 대화 열쇠·안 읽은 수를 지우고, 푸시 토큰을 이 서비스의 대화에서 뺍니다 — 다음 사람에게 앞사람 대화가 보이지 않게.
+    /// 이용 기록(IssuecatUsage.swift)을 같은 앱에 넣었으면 그쪽 reset도 같이 됩니다.
+    public static func reset() {
+        onMain { state.reset() }
+    }
+
+    /// 예전에 직접 그린 화면(IssuecatReport 등)으로 받은 대화 열쇠를 넘깁니다 — 「지난 문의」에 이어 보입니다. 쥔 푸시 토큰도 겁니다.
+    public static func importThreads(_ threads: [(reportId: String, threadKey: String)]) {
+        let list = threads.map { SavedThread(reportId: $0.reportId, threadKey: $0.threadKey) }
+        onMain {
+            for t in list.reversed() {
+                state.store.add(t)
+                state.attachPush(reportId: t.reportId, threadKey: t.threadKey)
+            }
+            state.refreshUnread()
+        }
+    }
+
+    /// 신고에 같이 실을 앱 정보(선택) — 앱 판·OS·기기는 SDK가 넣습니다. 글자만, 웹 위젯 context와 같은 한도.
+    public static func setContext(_ context: [String: String]) {
+        onMain {
+            state.extraContext = context
+            state.screen?.send(["type": "config", "context": state.contextJSON()])
+        }
+    }
+
+    /// 문의 창을 엽니다. thread: 답 알림을 눌렀을 때 그 신고 번호(푸시의 threadId)를 주면 그 대화가 바로 열립니다.
+    public static func open(thread: String? = nil) {
+        onMain { state.open(thread: thread, kind: nil) }
+    }
+
+    /// 문의 창을 그 갈래로 바로 엽니다: kind "inquiry"(문의하기 — 운영자와 대화) · "report"(문제 신고하기 — 지금 화면부터).
+    /// 운영자가 꺼 둔 갈래를 부르면 켜진 갈래로 열립니다. 그냥 open()은 첫 화면(손님이 고름)입니다. 창이 이미 열려 있으면 그 갈래로 옮깁니다.
+    public static func open(kind: String) {
+        onMain { state.open(thread: nil, kind: kind) }
+    }
+
+    /// 지난 문의부터 엽니다: view "threads" — 앱 메뉴 「내 문의」에서. 지난 문의가 없으면 첫 화면입니다. 창이 이미 열려 있으면 그 자리로 옮깁니다.
+    public static func open(view: String) {
+        onMain { state.open(thread: nil, kind: nil, view: view) }
+    }
+
+    /// 안 읽은 답 수. 창이 열려 있으면 바뀔 때마다, 닫혀 있으면 앱이 앞에 있는 동안 서버에 물어 부릅니다(15초에서 2분까지 점점 느리게, 앞으로 올 때 바로 — 지금 값도 한 번).
+    public static func onUnread(_ callback: @escaping (Int) -> Void) {
+        let cb = SendBox(callback)
+        onMain {
+            state.unreadCallback = cb.value
+            state.refreshUnread()
+        }
+    }
+
+    /// 답 푸시 토큰(APNs 16진수면 platform "apns", Firebase로 받으면 "fcm"). 쥐고 있다가 보낸 문의마다 겁니다.
+    /// 운영자가 서비스 설정 「앱 고객에게 푸시」에 그 열쇠를 아직 안 올렸으면 서버가 ready:false로 답합니다(등록은 됨, 푸시는 안 감) —
+    /// 그때 onPushReady에 false가 오고, 이 앱에서 한 번 콘솔에 「[IssueChat] 푸시 열쇠가 아직 없어요」를 찍습니다.
+    public static func registerPush(token: String, platform: String = "apns") {
+        onMain {
+            state.pushToken = (token, platform)
+            for t in state.allThreads() { state.attachPush(reportId: t.reportId, threadKey: t.threadKey) }
+        }
+    }
+
+    /// (선택) 토큰을 대화에 걸 때마다 서버 답: true = 푸시 준비됨, false = 운영자가 그 종류(apns·fcm)의 푸시 열쇠를 아직 안 올림.
+    public static func onPushReady(_ callback: @escaping (Bool) -> Void) {
+        let cb = SendBox(callback)
+        onMain { state.pushReadyCallback = cb.value }
+    }
+
+    /// APNs 기기 토큰(Data)을 registerPush에 줄 16진수 글로.
+    public static func hex(_ deviceToken: Data) -> String { deviceToken.map { String(format: "%02x", $0) }.joined() }
+
+    /// 받은 푸시가 IssueChat 답이면 그 신고 번호 — Issuecat.open(thread:)에 줍니다.
+    public static func threadId(fromPush userInfo: [AnyHashable: Any]) -> String? {
+        ((userInfo["issuecat"] ?? userInfo[oldPushMark]) as? String) == "reply" ? userInfo["threadId"] as? String : nil
+    }
+
+    // MARK: 안
+
+    @MainActor private static let state = State()
+    private static func onMain(_ f: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread { MainActor.assumeIsolated { f() } } else { let b = SendBox(f); DispatchQueue.main.async { MainActor.assumeIsolated { b.value() } } }
+    }
+
+    /// 값을 화면 스레드로 넘기는 상자 — 넘긴 뒤에는 화면 스레드에서만 씁니다(Swift 6 모드에서도 공개 함수 꼴을 그대로 두려고)
+    fileprivate struct SendBox<T>: @unchecked Sendable { let value: T; init(_ v: T) { value = v } }
+
+    /// 이용 기록(IssuecatUsage.swift)과 로그인을 잇는 알림 이름 — 두 파일이 서로를 몰라도(하나만 넣어도) 컴파일됩니다.
+    /// 로그인: userInfo = ["id", "name"?, "email"?], 로그아웃: userInfo 없음. 지금 로그인 상태는 UserDefaults의 Old.userKey 자리(이 실행에서 쓴 것만 — "pid"로 가름).
+    fileprivate static let userNotification = Notification.Name("com.issuecat.user")
+    /// 문의 화면과 주고받는 다리 이름과 메시지 표시 칸
+    fileprivate static let bridgeName = "IssuecatBridge"
+    fileprivate static let messageMark = "issuecat"
+    /// 앱 → 화면: 화면의 window.issuecatReceive로. 없으면(앞 판 화면) 옛 이름 window.Cuelen.receive로 — 있는 것 하나에만 보낸다
+    fileprivate static func receiveJS(_ json: String) -> String {
+        "(window.issuecatReceive||(window.\(Old.screenObject)&&window.\(Old.screenObject).receive)||function(){})(\(json))"
+    }
+
+    fileprivate struct SavedThread: Codable { let reportId: String; let threadKey: String }
+
+    /// 대화 열쇠는 Keychain에 둡니다 — 앱을 지웠다 다시 깔아도 남아 「지난 문의」가 이어집니다(UserDefaults는 지우면 사라짐).
+    fileprivate struct ThreadStore {
+        let account: String
+        private let service = Issuecat.Old.threadsService
+        func threads() -> [SavedThread] {
+            var q = base()
+            q[kSecReturnData as String] = true
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            var out: AnyObject?
+            // Keychain을 못 쓰는 앱(서명 권한 없음 등)은 UserDefaults 사본으로 — 그때는 앱을 지우면 사라진다
+            let data = SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess ? out as? Data : UserDefaults.standard.data(forKey: "\(service).\(account)")
+            return data.flatMap { try? JSONDecoder().decode([SavedThread].self, from: $0) } ?? []
+        }
+        func add(_ t: SavedThread) {
+            var list = threads().filter { $0.reportId != t.reportId }
+            list.insert(t, at: 0)
+            guard let data = try? JSONEncoder().encode(Array(list.prefix(200))) else { return }
+            UserDefaults.standard.set(data, forKey: "\(service).\(account)")
+            let attrs: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock]
+            if SecItemUpdate(base() as CFDictionary, attrs as CFDictionary) == errSecItemNotFound {
+                var q = base()
+                attrs.forEach { q[$0.key] = $0.value }
+                SecItemAdd(q as CFDictionary, nil)
+            }
+        }
+        func clear() {
+            SecItemDelete(base() as CFDictionary)
+            UserDefaults.standard.removeObject(forKey: "\(service).\(account)")
+        }
+        private func base() -> [String: Any] {
+            [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+        }
+    }
+
+    @MainActor fileprivate final class State {
+        var installKey = ""
+        var baseURL = URL(string: "https://issuecat.com")!
+        var app: String?
+        var user: [String: String]?
+        var extraContext: [String: String] = [:]
+        var unreadCallback: ((Int) -> Void)?
+        var pushReadyCallback: ((Bool) -> Void)?
+        private var warnedNotReady = false
+        var pushToken: (token: String, provider: String)?
+        var capture = true
+        var test = false
+        var accent: String?
+        var accentDark: String?
+        var locale: String?
+        weak var screen: ScreenController?
+        private var watching = false
+        /// 다른 기기에서 보낸 대화(확인 값으로 서버가 다시 만들어 준 열쇠)는 메모리에만 — Keychain에 남기지 않고 앱이 켜질 때·앞에 올 때 다시 받는다
+        private var personThreads: [SavedThread] = []
+        private var personAccount = ""
+        /// 이 기기에서 보낸 대화(Keychain) + 받은 대화(메모리)
+        func allThreads() -> [SavedThread] {
+            let own = store.threads()
+            guard personAccount == who, !personThreads.isEmpty else { return own }
+            let ids = Set(own.map { $0.reportId })
+            return own + personThreads.filter { !ids.contains($0.reportId) }
+        }
+        /// 받은 대화를 메모리에 더한다(열쇠가 바뀌었으면 새 값으로) — 새로 더한 것만 true
+        @discardableResult func rememberPerson(_ r: String, _ k: String) -> Bool {
+            if personAccount != who { personThreads = []; personAccount = who }
+            if store.threads().contains(where: { $0.reportId == r }) { return false }
+            if let i = personThreads.firstIndex(where: { $0.reportId == r }) {
+                if personThreads[i].threadKey != k { personThreads[i] = SavedThread(reportId: r, threadKey: k) }
+                return false
+            }
+            personThreads.append(SavedThread(reportId: r, threadKey: k))
+            return true
+        }
+        /// 대화 열쇠 자리: 로그인한 사람마다 따로(설치키 + 아이디 해시), 로그인 없이 쓰는 앱은 설치키 하나
+        var who: String {
+            guard let id = user?["id"] else { return installKey }
+            let h = SHA256.hash(data: Data("\(installKey):\(id)".utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+            return "\(installKey):u:\(h)"
+        }
+        var store: ThreadStore { ThreadStore(account: who) }
+
+        /// 로그인하면 이 기기의 익명 대화를 그 사람에게(Intercom 리드 → 사용자·Chatwoot setUser처럼): 로그인 없이 보낸 대화(설치키 자리)를
+        /// 그 사람 자리로 옮기고 설치키 자리는 비운다 — 한 번 사람에게 간 대화는 익명 자리로 돌아가지 않아 로그아웃 뒤·다음 사람에게는 안 보인다.
+        /// 앞 판(사람 구분 없이 설치키 자리 하나)이 남긴 목록도 이 길로 처음 identify하는 사람(앱이 되살린 로그인)에게 간다.
+        /// 서버에도 「이 대화들은 이 사람」을 알린다(운영 화면 신고자) — 못 알렸으면 다음 identify 때 다시.
+        /// identify를 안 쓰는 앱은 설치키 자리를 지금처럼 이 기기의 목록으로 쓴다.
+        func carryAnon() {
+            guard let u = user, !installKey.isEmpty else { return }
+            let anon = ThreadStore(account: installKey)
+            let list = anon.threads()
+            let pendingKey = Issuecat.Old.threadsMovedPrefix + who
+            if !list.isEmpty {
+                for t in list.reversed() { store.add(t) }
+                // 그 사람 자리에서 다 읽힐 때만 익명 자리를 비운다 — 못 썼으면 그대로 두고 다음 identify 때 다시
+                let have = Set(store.threads().map { $0.reportId })
+                guard list.allSatisfy({ have.contains($0.reportId) }) else { return }
+                anon.clear()
+                UserDefaults.standard.set(true, forKey: pendingKey)
+            }
+            guard UserDefaults.standard.bool(forKey: pendingKey) else { return }
+            let mine = store.threads().prefix(50).map { ["reportId": $0.reportId, "threadKey": $0.threadKey] }
+            post("/v1/ingest/threads/claim", ["installKey": installKey, "user": u, "threads": Array(mine)]) { obj in
+                if obj?["ok"] as? Bool == true { UserDefaults.standard.removeObject(forKey: pendingKey) }
+            }
+        }
+
+        /// 기기 사이 잇기: identify에 확인 값(hash)이 있으면 그 사람의 모든 문의(다른 기기에서 보낸 것 포함)를 받아 이 기기 목록에 더한다.
+        /// 이 기기가 쥔 대화는 그 사람에게 이어 다른 기기에서도 보이게 한다. 확인 값이 틀리면(401) 아무것도 안 바뀐다 — 이 기기 목록만.
+        func syncPerson() {
+            guard let u = user, let id = u["id"], let hash = u["hash"], !installKey.isEmpty else { return }
+            let account = who
+            let mine = store.threads().prefix(50).map { ["reportId": $0.reportId, "threadKey": $0.threadKey] }
+            post("/v1/ingest/threads/mine", ["installKey": installKey, "user": ["id": id, "hash": hash], "threads": Array(mine)]) { obj in
+                guard account == self.who, let list = obj?["threads"] as? [[String: Any]] else { return }
+                var added = false
+                for t in list.reversed() {
+                    guard let r = t["reportId"] as? String, let k = t["threadKey"] as? String, !r.isEmpty, !k.isEmpty else { continue }
+                    if self.rememberPerson(r, k) {
+                        self.attachPush(reportId: r, threadKey: k)
+                        added = true
+                    }
+                }
+                if added { self.refreshUnread() }
+            }
+        }
+
+        func startForegroundWatch() {
+            guard !watching else { return }
+            watching = true
+            NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    Issuecat.state.refreshUnread()
+                    Issuecat.state.flushOutbox()
+                    Issuecat.state.syncPerson()   // 다른 기기에서 그사이 보낸 문의
+                }
+            }
+            NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { Issuecat.state.stopPolling() }
+            }
+        }
+
+        /// 이용 기록 쪽에 지금 로그인 상태를 알린다(같은 사람·이미 로그아웃이면 그쪽이 건너뜀)
+        func announceUser() {
+            // 확인 값(hash)은 이용 기록 쪽에 넘기지 않는다 — 문의 창만 쓴다
+            let shared = user?.filter { $0.key != "hash" }
+            if let u = shared {
+                var saved: [String: Any] = u
+                saved["pid"] = Int(ProcessInfo.processInfo.processIdentifier)
+                UserDefaults.standard.set(saved, forKey: Issuecat.Old.userKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Issuecat.Old.userKey)
+            }
+            NotificationCenter.default.post(name: Issuecat.userNotification, object: nil, userInfo: shared)
+            NotificationCenter.default.post(name: Issuecat.Old.userNotification, object: nil, userInfo: shared)   // 앞 판 이용 기록 파일이 듣는 이름(새 판은 둘 다 듣고 같은 사람은 한 번만 셉니다)
+        }
+
+        func reset() {
+            personThreads = []                          // 다른 기기에서 받은 열쇠(메모리)
+            store.clear()                               // 로그아웃하는 사람의 대화 열쇠
+            ThreadStore(account: installKey).clear()    // 로그인 없이 보낸 것도(앞 판과 같이 이 기기에서 지운다)
+            user = nil
+            announceUser()
+            if let p = pushToken { post("/v1/ingest/threads/push/remove", ["installKey": installKey, "token": p.token]) { _ in } }
+            // 화면이 제 저장소(localStorage)에 둔 대화 목록도 지운다 — 남기면 다음 사람에게 보인다
+            let host = baseURL.host ?? ""
+            WKWebsiteDataStore.default().fetchDataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes()) { records in
+                let mine = records.filter { $0.displayName == host || host.hasSuffix($0.displayName) }
+                MainActor.assumeIsolated {
+                    WKWebsiteDataStore.default().removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: mine) {}
+                }
+            }
+            screen?.dismiss(animated: false)
+            unreadCallback?(0)
+        }
+
+        func contextJSON() -> [String: String] {
+            var c: [String: String] = [:]
+            if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String { c["appVersion"] = v }
+            c["os"] = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+            var sys = utsname()
+            uname(&sys)
+            let machine = withUnsafeBytes(of: &sys.machine) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
+            c["device"] = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? machine
+            extraContext.forEach { c[$0.key] = $0.value }
+            return c
+        }
+
+        func cfg(thread: String?, kind: String? = nil) -> [String: Any] {
+            var o: [String: Any] = ["v": 1, "sdk": "swift/\(Issuecat.version)", "context": contextJSON()]
+            if let a = app { o["app"] = a }
+            if !capture { o["capture"] = false }
+            if test { o["test"] = true }
+            if let u = user { o["user"] = u }
+            let saved = allThreads()
+            if !saved.isEmpty { o["threads"] = saved.map { ["reportId": $0.reportId, "threadKey": $0.threadKey] } }
+            if let t = thread { o["thread"] = t }
+            if let k = kind { o["kind"] = k }
+            o["pick"] = true   // 사진 고르기는 이 파일이(pick-photos → photos)
+            if let a = accentJSON() { o["accent"] = a }
+            // 창의 말: 앱이 정한 값, 없으면 앱이 지금 고른 지역화(휴대폰 언어가 아니라 앱이 실제로 돌고 있는 말)
+            if let l = locale ?? Bundle.main.preferredLocalizations.first(where: { $0 != "Base" }) ?? Bundle.main.developmentLocalization { o["locale"] = l }
+            return o
+        }
+
+        /// 앱 색: 한 색이면 글 하나(두 판 같은 색), 어두운 색이 있으면 { light, dark }
+        func accentJSON() -> Any? {
+            if let d = accentDark {
+                var o: [String: String] = ["dark": d]
+                if let a = accent { o["light"] = a }
+                return o
+            }
+            return accent
+        }
+
+        func open(thread: String?, kind: String?, view: String? = nil) {
+            guard !installKey.isEmpty else { assertionFailure("Issuecat.configure(installKey:)를 먼저 부르세요"); return }
+            if let s = screen {
+                // 이미 열려 있으면(빠르게 두 번 눌러도 창은 하나) 그 자리로 옮긴다
+                if let t = thread { s.send(["type": "config", "threads": cfg(thread: nil)["threads"] ?? [], "thread": t]) }
+                else if let k = kind { s.send(["type": "config", "kind": k]) }
+                else if let v = view { s.send(["type": "config", "view": v]) }
+                return
+            }
+            guard let top = Self.topController() else { return }
+            let shot = capture ? Self.snapshot(top.view.window) : nil   // 문의 창이 덮기 전의 앱 화면
+            var c = cfg(thread: thread, kind: kind)
+            if let v = view { c["view"] = v }
+            let json = (try? JSONSerialization.data(withJSONObject: c)) ?? Data()
+            var comps = URLComponents(url: baseURL.appendingPathComponent("inquiry"), resolvingAgainstBaseURL: false)!
+            comps.queryItems = [URLQueryItem(name: "k", value: installKey)]
+            comps.fragment = "cfg=" + json.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            let vc = ScreenController(url: comps.url!, shot: shot, origin: baseURL)
+            #if DEBUG
+            // 개발 빌드에서 한 번 알린다(Apptentive WebVewController.swift:89-100, BSD-3 방식 — 다만 멈추지 않고 글만): 카메라 허락 글이 없으면 「사진 찍기」 줄을 감춘다
+            if !Self.warnedCamera, Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") == nil {
+                Self.warnedCamera = true
+                print("[IssueChat] Info.plist에 NSCameraUsageDescription이 없어 문의 창 사진 고르기에 「사진 찍기」 줄을 감춥니다(사진 보관함은 그대로). 카메라로 찍게 하려면 그 키를 넣으세요.")
+            }
+            #endif
+            screen = vc
+            stopPolling()
+            top.present(vc, animated: true)
+        }
+
+        // 화면 → 앱
+        func handle(_ m: [String: Any], from vc: ScreenController) {
+            switch m["type"] as? String {
+            case "capture-request":
+                let id = m["id"] as? String ?? ""
+                if let jpeg = vc.shot { vc.send(["type": "capture", "id": id, "jpeg": jpeg]) } else { vc.send(["type": "capture", "id": id, "none": true]) }
+            case "sent":
+                if let r = m["reportId"] as? String, let k = m["threadKey"] as? String {
+                    store.add(SavedThread(reportId: r, threadKey: k))
+                    attachPush(reportId: r, threadKey: k)
+                }
+            case "threads":
+                // 창이 받아 온 대화(다른 기기에서 보낸 것·옛 길의 것) — 쥐어 두면 창이 닫혀 있을 때도 새 답 수에 든다.
+                // 다른 기기에서 보낸 것(from "person")은 메모리에만, 옛 길의 것은 Keychain에
+                let person = m["from"] as? String == "person"
+                for t in (m["threads"] as? [[String: Any]] ?? []).reversed() {
+                    guard let r = t["reportId"] as? String, let k = t["threadKey"] as? String, !r.isEmpty, !k.isEmpty else { continue }
+                    if person {
+                        if rememberPerson(r, k) { attachPush(reportId: r, threadKey: k) }
+                    } else if !store.threads().contains(where: { $0.reportId == r }) {
+                        store.add(SavedThread(reportId: r, threadKey: k))
+                        attachPush(reportId: r, threadKey: k)
+                    }
+                }
+            case "unread":
+                if let n = (m["count"] as? NSNumber)?.intValue { unreadCallback?(n) }
+            case "close":
+                vc.dismiss(animated: true)
+            case "queued":
+                // 망이 끊겨 못 보낸 문의·답장(요청 그대로) — 앱이 앞에 올 때 대신 보낸다
+                if let id = m["id"] as? String, let path = m["path"] as? String, let body = m["body"] as? String, path.hasPrefix("/v1/ingest/") {
+                    outbox.add(Pending(id: id, path: path, body: body, who: who))   // 쓴 사람 — 보낸 뒤 받은 대화 열쇠를 그 사람 자리에
+                }
+            case "dequeued":
+                if let id = m["id"] as? String { outbox.remove(id) }
+            case "pick-photos":
+                // 클립 단추: 네이티브 고르기 → 고른 그림(JPEG base64)을 화면에. 고르지 않으면 빈 목록
+                let id = m["id"] as? String ?? ""
+                let max = (m["max"] as? NSNumber)?.intValue ?? Issuecat.maxPhotos
+                vc.pickPhotos(max: max, multiple: true) { [weak vc] jpegs in
+                    vc?.send(["type": "photos", "id": id, "jpegs": jpegs.map { $0.base64EncodedString() }])
+                }
+            case "open-url":
+                // 창 아래 IssueChat 표시 등: 문의 창 안에서 넘어가지 않게 바깥 브라우저로
+                if let s = m["url"] as? String, let u = URL(string: s), u.scheme == "https" || u.scheme == "http" { UIApplication.shared.open(u) }
+            default:
+                break
+            }
+        }
+
+        // 두었다 보내기: 화면이 망 문제로 못 보낸 요청을 UserDefaults에 두고, 앱이 앞에 올 때(창이 닫혀 있으면) 오래된 것부터 보낸다.
+        // 같은 신고·답장 번호라 화면이 먼저 보냈어도 서버는 한 번만 받는다. 다시 보내도 안 받는 것(4xx, 408·429 빼고)은 버린다.
+        fileprivate struct Pending: Codable { let id: String; let path: String; let body: String; var who: String? = nil }
+        fileprivate struct Outbox {
+            let account: String
+            private var key: String { Issuecat.Old.outboxPrefix + account }
+            func all() -> [Pending] { UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode([Pending].self, from: $0) } ?? [] }
+            func save(_ l: [Pending]) {
+                if l.isEmpty { UserDefaults.standard.removeObject(forKey: key) } else if let d = try? JSONEncoder().encode(l) { UserDefaults.standard.set(d, forKey: key) }
+            }
+            func add(_ p: Pending) { save(all().filter { $0.id != p.id } + [p]) }
+            func remove(_ id: String) { save(all().filter { $0.id != id }) }
+        }
+        var outbox: Outbox { Outbox(account: installKey) }
+        private var flushing = false
+
+        func flushOutbox() {
+            guard !flushing, screen == nil, !installKey.isEmpty, let p = outbox.all().first else { return }
+            flushing = true
+            var req = URLRequest(url: URL(string: p.path, relativeTo: baseURL)!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "content-type")
+            req.httpBody = Data(p.body.utf8)
+            req.timeoutInterval = 30
+            URLSession.shared.dataTask(with: req) { data, res, err in
+                let code = (res as? HTTPURLResponse)?.statusCode ?? 0
+                let failed = err != nil
+                DispatchQueue.main.async {
+                    let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    self.flushing = false
+                    if failed || code == 0 || code >= 500 || code == 408 || code == 429 { return } // 망·서버 사정: 다음에 앞에 올 때
+                    self.outbox.remove(p.id)
+                    if (200..<300).contains(code), p.path == "/v1/ingest/reports",
+                       let sent = (try? JSONSerialization.jsonObject(with: Data(p.body.utf8))) as? [String: Any], let r = sent["reportId"] as? String,
+                       let k = (obj?["threadKey"] as? String) ?? (sent["threadKey"] as? String) {
+                        let owner = ThreadStore(account: p.who ?? self.who)
+                        owner.add(SavedThread(reportId: r, threadKey: k))
+                        if owner.account == self.who { self.attachPush(reportId: r, threadKey: k) }
+                    }
+                    self.flushOutbox()
+                }
+            }.resume()
+        }
+
+        func attachPush(reportId: String, threadKey: String) {
+            guard let p = pushToken else { return }
+            let id = reportId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? reportId
+            post("/v1/ingest/threads/\(id)/push", ["installKey": installKey, "threadKey": threadKey, "provider": p.provider, "token": p.token]) { obj in
+                guard let ready = obj?["ready"] as? Bool else { return }
+                if !ready && !self.warnedNotReady {
+                    self.warnedNotReady = true
+                    print("[IssueChat] 푸시 열쇠가 아직 없어요(ready:false) — 토큰은 등록됐지만 답 푸시는 안 가요. 운영자가 「설정」 → 「알림」 탭 → 「앱 고객에게 푸시」에 \(p.provider == "fcm" ? "FCM 서비스 계정" : "APNs 키(.p8)")를 올리면 가요.")
+                }
+                self.pushReadyCallback?(ready)
+            }
+        }
+
+        /// 닫혀 있을 때의 안 읽은 수: 저장한 열쇠로 묻는다. 앱이 앞에 있는 동안은 푸시가 없어도 새 답을 알아채게
+        /// 15초에서 시작해 바뀐 게 없으면 두 배씩 2분까지 늘려 다시 묻는다(앞으로 올 때·창을 닫을 때·답이 오면 15초로). 뒤로 가면 멈춘다.
+        private var pollTimer: Timer?
+        private var pollGap: TimeInterval = 15
+        private var lastTotal: Int?
+        func refreshUnread(fromTimer: Bool = false) {
+            if !fromTimer { pollGap = 15 }
+            guard let cb = unreadCallback, !installKey.isEmpty, screen == nil else { stopPolling(); return }
+            let saved = allThreads()
+            if saved.isEmpty { stopPolling(); cb(0); return }
+            let list = saved.prefix(50).map { ["reportId": $0.reportId, "threadKey": $0.threadKey] }
+            post("/v1/ingest/threads/unread", ["installKey": installKey, "threads": list]) { obj in
+                let n = (obj?["total"] as? NSNumber)?.intValue
+                if let n = n { cb(n) }
+                if let n = n, let was = self.lastTotal, n != was { self.pollGap = 15 } else if fromTimer { self.pollGap = min(self.pollGap * 2, 120) }
+                if let n = n { self.lastTotal = n }
+                self.schedulePoll()
+            }
+        }
+        func stopPolling() {
+            pollTimer?.invalidate()
+            pollTimer = nil
+        }
+        private func schedulePoll() {
+            stopPolling()
+            guard unreadCallback != nil, screen == nil, UIApplication.shared.applicationState != .background else { return }
+            pollTimer = Timer.scheduledTimer(withTimeInterval: pollGap, repeats: false) { _ in
+                MainActor.assumeIsolated { Issuecat.state.refreshUnread(fromTimer: true) }
+            }
+        }
+
+        private func post(_ path: String, _ body: [String: Any], done: @escaping @MainActor ([String: Any]?) -> Void) {
+            var req = URLRequest(url: URL(string: path, relativeTo: baseURL)!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "content-type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            let finish = SendBox(done)
+            URLSession.shared.dataTask(with: req) { data, _, _ in
+                DispatchQueue.main.async {
+                    let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    MainActor.assumeIsolated { finish.value(obj) }
+                }
+            }.resume()
+        }
+
+        static var warnedCamera = false
+
+        static func topController() -> UIViewController? {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let windows = (scenes.filter { $0.activationState == .foregroundActive } + scenes.filter { $0.activationState != .foregroundActive }).flatMap { $0.windows }
+            var top = (windows.first(where: { $0.isKeyWindow }) ?? windows.first)?.rootViewController
+            while let p = top?.presentedViewController { top = p }
+            return top
+        }
+
+        /// 지금 앱 화면 → JPEG base64(긴 변 1600px 안, 품질 0.7)
+        static func snapshot(_ window: UIWindow?) -> String? {
+            guard let w = window, w.bounds.width > 0 else { return nil }
+            let scale = min(w.screen.scale, 1600 / max(w.bounds.width, w.bounds.height))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            let img = UIGraphicsImageRenderer(bounds: w.bounds, format: format).image { _ in
+                w.drawHierarchy(in: w.bounds, afterScreenUpdates: false)
+            }
+            return img.jpegData(compressionQuality: 0.7)?.base64EncodedString()
+        }
+    }
+
+    /// 화면 전체 웹뷰. 색·글·배치는 웹 화면이 정한다 — 여기는 다리와 닫기뿐.
+    /// 한 글에 붙는 그림 수 — Intercom 메신저 「up to 10 images or files at once」 등 공개 값(서버·화면과 같은 값)
+    fileprivate static let maxPhotos = 10
+    /// 「사진 찍기」를 메뉴에 넣어도 되나: 카메라가 있고 앱 Info.plist에 카메라 허락 글이 있을 때만(없으면 카메라에 닿는 순간 iOS가 앱을 닫는다 — Apple 문서 「Otherwise, the system terminates your app.」)
+    @MainActor fileprivate static var cameraUsable: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") != nil && UIImagePickerController.isSourceTypeAvailable(.camera)
+    }
+
+    fileprivate final class ScreenController: UIViewController, WKNavigationDelegate, WKScriptMessageHandler, WKUIDelegate, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let url: URL
+        let shot: String?
+        let origin: URL
+        private var web: WKWebView!
+
+        init(url: URL, shot: String?, origin: URL) {
+            self.url = url; self.shot = shot; self.origin = origin
+            super.init(nibName: nil, bundle: nil)
+            modalPresentationStyle = .fullScreen
+        }
+        required init?(coder: NSCoder) { nil }
+
+        override func loadView() {
+            let conf = WKWebViewConfiguration()
+            conf.websiteDataStore = .default()
+            for name in [Issuecat.bridgeName, Issuecat.Old.bridgeName] { conf.userContentController.add(WeakHandler(self), name: name) }
+            web = WKWebView(frame: .zero, configuration: conf)
+            web.navigationDelegate = self
+            web.uiDelegate = self   // iOS 18.4+: 화면의 파일 고르기도 아래 고르기로(runOpenPanel)
+            web.isOpaque = false
+            web.backgroundColor = .systemBackground
+            // 안전 영역·키보드는 화면(viewport-fit=cover, env(safe-area-inset-*), visualViewport)이 맡는다
+            web.scrollView.contentInsetAdjustmentBehavior = .never
+            web.scrollView.bounces = false
+            web.allowsBackForwardNavigationGestures = false
+            if #available(iOS 16.4, *) { web.isInspectable = true }
+            view = web
+            Self.hideFormBar(web)
+        }
+
+        /// 키보드 위 「↑ ↓ 완료」 띠(웹뷰의 입력 보조 막대)를 이 웹뷰에서만 뺀다 — 앱 채팅 입력창처럼 키보드 바로 위에 입력창이 붙는다.
+        /// 이 웹뷰의 글 받는 판 하나만 그 막대가 없는 하위 클래스로 바꾼다(앱의 다른 웹뷰는 그대로). 판 이름이 바뀐 iOS에서는 아무 일도 안 한다(막대가 그대로 보일 뿐).
+        static func hideFormBar(_ web: WKWebView) {
+            guard let content = web.scrollView.subviews.first(where: { NSStringFromClass(type(of: $0)).hasPrefix("WKContent") }) else { return }
+            let base: AnyClass = type(of: content)
+            let name = "IssuecatNoFormBar_" + NSStringFromClass(base)
+            var cls: AnyClass? = NSClassFromString(name)
+            if cls == nil, let made = objc_allocateClassPair(base, name, 0) {
+                let none: @convention(block) (AnyObject) -> AnyObject? = { _ in nil }
+                class_addMethod(made, #selector(getter: UIResponder.inputAccessoryView), imp_implementationWithBlock(none), "@@:")
+                objc_registerClassPair(made)
+                cls = made
+            }
+            if let c = cls { object_setClass(content, c) }
+        }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            web.load(URLRequest(url: url))
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            if presentingViewController == nil || isBeingDismissed {
+                for name in [Issuecat.bridgeName, Issuecat.Old.bridgeName] { web.configuration.userContentController.removeScriptMessageHandler(forName: name) }
+                if Issuecat.state.screen === self { Issuecat.state.screen = nil; Issuecat.state.flushOutbox(); Issuecat.state.refreshUnread() }
+            }
+        }
+
+        func send(_ m: [String: Any]) {
+            guard let data = try? JSONSerialization.data(withJSONObject: m), let s = String(data: data, encoding: .utf8) else { return }
+            web.evaluateJavaScript(Issuecat.receiveJS(s), completionHandler: nil)
+        }
+
+        func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard [Issuecat.bridgeName, Issuecat.Old.bridgeName].contains(message.name), let m = message.body as? [String: Any],
+                  m[Issuecat.messageMark] != nil || m[Issuecat.Old.messageMark] != nil else { return }
+            Issuecat.state.handle(m, from: self)
+        }
+
+        // 우리 주소 밖으로 가는 고리(답 속 링크 등)와 새 창(target=_blank — 웹뷰가 새 창을 안 만들어 그냥 두면 아무 일도 없다)은 Safari로. 창은 그대로.
+        func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+            guard let u = a.request.url else { return decisionHandler(.cancel) }
+            let ours = u.scheme == "about" || u.scheme == "data" || (u.host == origin.host && u.port == origin.port)
+            if ours && a.targetFrame != nil { return decisionHandler(.allow) }
+            if a.targetFrame?.isMainFrame != false, ["http", "https", "mailto", "tel"].contains(u.scheme ?? "") { UIApplication.shared.open(u) }
+            decisionHandler(.cancel)
+        }
+
+        // 망이 없거나 서버가 안 받으면: 흰 화면에 갇히지 않게 한 줄과 닫기·다시 시도
+        func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { showOffline() }
+        func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) {
+            if (e as NSError).code != NSURLErrorCancelled { showOffline() }
+        }
+        func webView(_ w: WKWebView, decidePolicyFor r: WKNavigationResponse, decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+            // 404(모르는 열쇠)는 화면이 한 줄 안내를 그린다. 5xx는 우리 안내로.
+            if let h = r.response as? HTTPURLResponse, h.statusCode >= 500, r.isForMainFrame { decisionHandler(.cancel); showOffline(); return }
+            decisionHandler(.allow)
+        }
+        func webViewWebContentProcessDidTerminate(_ w: WKWebView) { w.reload() }
+
+        // MARK: 사진 고르기
+        // 메뉴는 WebKit 자신의 파일 고르기 메뉴(WKFileUploadPanel.mm:757-778 · 957-980, BSD-2-Clause, WebKit/WebKit@2e84a82)를 본으로 —
+        // 「사진 보관함」(PHPicker, selectionLimit은 여러 장이면 0 대신 남은 칸 수)·「사진 찍기」(카메라)·취소. 다른 점 하나: 카메라 줄은 Issuecat.cameraUsable일 때만
+        // (조건식은 Deskwoot MediaPresenting.swift:25-40, MIT의 꼴). 「파일」 줄은 뺐다 — 문의 화면이 받는 것은 그림뿐이다.
+        // 화면 → 다리(pick-photos)로 부르는 길은 공개 본보기가 없어 직접 짰다. iOS 18.4+에서 화면이 파일 입력을 직접 열어도(runOpenPanel) 같은 고르기를 쓴다.
+        private var pickDone: (([Data]) -> Void)?
+
+        func pickPhotos(max: Int, multiple: Bool, done: @escaping ([Data]) -> Void) {
+            pickDone?([])   // 앞 물음은 빈 목록으로 끝낸다
+            pickDone = done
+            let limit = multiple ? Swift.max(1, Swift.min(max, Issuecat.maxPhotos)) : 1
+            guard Issuecat.cameraUsable else { return showLibrary(limit) }
+            let ko = Issuecat.korean
+            let sheet = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+            sheet.addAction(UIAlertAction(title: ko ? "사진 보관함" : "Photo Library", style: .default) { [weak self] _ in self?.showLibrary(limit) })
+            sheet.addAction(UIAlertAction(title: ko ? "사진 찍기" : "Take Photo", style: .default) { [weak self] _ in self?.showCamera() })
+            sheet.addAction(UIAlertAction(title: ko ? "취소" : "Cancel", style: .cancel) { [weak self] _ in self?.finishPick([]) })
+            if let pop = sheet.popoverPresentationController {
+                pop.sourceView = view
+                pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 80, width: 1, height: 1)
+            }
+            present(sheet, animated: true)
+        }
+
+        private func finishPick(_ list: [Data]) {
+            let d = pickDone
+            pickDone = nil
+            d?(list)
+        }
+
+        private func showLibrary(_ limit: Int) {
+            var conf = PHPickerConfiguration()
+            conf.filter = .images
+            conf.selectionLimit = limit
+            if #available(iOS 15, *) { conf.selection = .ordered }
+            let picker = PHPickerViewController(configuration: conf)
+            picker.delegate = self
+            present(picker, animated: true)
+        }
+
+        private func showCamera() {
+            let cam = UIImagePickerController()
+            cam.sourceType = .camera
+            cam.mediaTypes = ["public.image"]
+            cam.delegate = self
+            present(cam, animated: true)
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            picker.dismiss(animated: true)
+            let providers = results.map { SendBox($0.itemProvider) }
+            if providers.isEmpty { return finishPick([]) }
+            // 고른 차례대로: 장마다 UIImage로 읽어 JPEG(긴 변 1600, 화면이 다시 줄인다). 못 읽은 장은 빠진다.
+            let box = Collected(count: providers.count)
+            let group = DispatchGroup()
+            for (i, p) in providers.enumerated() {
+                guard p.value.canLoadObject(ofClass: UIImage.self) else { continue }
+                group.enter()
+                p.value.loadObject(ofClass: UIImage.self) { obj, _ in
+                    box.set(i, (obj as? UIImage).flatMap(Issuecat.jpeg))
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) { [weak self] in
+                MainActor.assumeIsolated { self?.finishPick(box.list()) }
+            }
+        }
+
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            picker.dismiss(animated: true)
+            finishPick([(info[.originalImage] as? UIImage).flatMap(Issuecat.jpeg)].compactMap { $0 })
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            picker.dismiss(animated: true)
+            finishPick([])
+        }
+
+        // iOS 18.4+: 화면이 파일 입력을 직접 열 때(앞 판 서버 등) 웹뷰 기본 메뉴 대신 위 고르기 — 고른 그림을 임시 파일로 넘긴다
+        @available(iOS 18.4, *)
+        func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor ([URL]?) -> Void) {
+            pickPhotos(max: Issuecat.maxPhotos, multiple: parameters.allowsMultipleSelection) { list in
+                if list.isEmpty { return completionHandler(nil) }
+                let dir = FileManager.default.temporaryDirectory
+                let urls = list.compactMap { d -> URL? in
+                    let u = dir.appendingPathComponent("issuecat-\(UUID().uuidString).jpg")
+                    return (try? d.write(to: u)) != nil ? u : nil
+                }
+                completionHandler(urls)
+            }
+        }
+
+        private func showOffline() {
+            let ko = (Locale.preferredLanguages.first ?? "").hasPrefix("ko")
+            let msg = ko ? "연결할 수 없어요. 인터넷 연결을 확인하고 다시 열어 주세요." : "Can't connect. Check your connection and try again."
+            let html = """
+            <!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light dark">
+            <body style="margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;box-sizing:border-box;font:15px -apple-system,sans-serif;text-align:center">
+            <p style="margin:0;line-height:1.6">\(msg)</p>
+            <div style="display:flex;gap:10px"><button onclick="location.replace('\(url.absoluteString)')" style="font:inherit;height:44px;padding:0 20px;border-radius:22px">\(ko ? "다시 시도" : "Retry")</button>
+            <button onclick="webkit.messageHandlers.\(Issuecat.bridgeName).postMessage({\(Issuecat.messageMark):1,type:'close'})" style="font:inherit;height:44px;padding:0 20px;border-radius:22px">\(ko ? "닫기" : "Close")</button></div></body>
+            """
+            web.loadHTMLString(html, baseURL: URL(string: "about:blank"))
+            Issuecat.state.handle([Issuecat.messageMark: 1, "type": "error", "code": "load_failed"], from: self)
+        }
+    }
+
+    /// 화면 말이 한국어인가(고르기 메뉴 글): 앱이 준 locale, 없으면 앱이 지금 쓰는 말
+    @MainActor fileprivate static var korean: Bool {
+        (state.locale ?? Bundle.main.preferredLocalizations.first(where: { $0 != "Base" }) ?? Bundle.main.developmentLocalization ?? "").hasPrefix("ko")
+    }
+
+    /// 고른 그림 → JPEG(긴 변 1600 안, 품질 0.8 — 화면이 같은 규칙으로 다시 줄인다). 투명한 곳은 흰 바탕
+    fileprivate static func jpeg(_ img: UIImage) -> Data? {
+        let long = Swift.max(img.size.width, img.size.height)
+        guard long > 0 else { return nil }
+        let k = Swift.min(1, 1600 / long)
+        let size = CGSize(width: Swift.max(1, (img.size.width * k).rounded()), height: Swift.max(1, (img.size.height * k).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let out = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            img.draw(in: CGRect(origin: .zero, size: size))
+        }
+        return out.jpegData(compressionQuality: 0.8)
+    }
+
+    /// 여러 스레드에서 오는 고른 그림을 차례 자리에 모은다
+    fileprivate final class Collected: @unchecked Sendable {
+        private var items: [Data?]
+        private let lock = NSLock()
+        init(count: Int) { items = Array(repeating: nil, count: count) }
+        func set(_ i: Int, _ d: Data?) { lock.lock(); items[i] = d; lock.unlock() }
+        func list() -> [Data] { lock.lock(); defer { lock.unlock() }; return items.compactMap { $0 } }
+    }
+
+    /// WKUserContentController가 화면을 붙잡지 않게
+    private final class WeakHandler: NSObject, WKScriptMessageHandler {
+        weak var target: WKScriptMessageHandler?
+        init(_ t: WKScriptMessageHandler) { target = t }
+        func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) { target?.userContentController(c, didReceive: m) }
+    }
+}
+
+// MARK: 옛 코드 호환 — 앞 판(옛 이름 Cuelen·문제콕) 앱 코드·파일과 섞여도 돌게 하는 이름을 여기 모읍니다.
+
+/// 앞 판 서버가 보낸 답 푸시의 표시 칸 이름 — 그 칸으로 온 푸시도 받는다
+fileprivate let oldPushMark = "munjaekok"
+
+/// 옛 이름(Cuelen) — 이미 붙은 앱의 Cuelen.… 코드가 그대로 돈다
+public typealias Cuelen = Issuecat
+
+extension Issuecat {
+    /// 옛 이름들. 저장 자리 이름은 앞 판이 쓰던 값 그대로입니다 — 바꾸면 저장한 대화 열쇠·못 보낸 문의·로그인 상태를 잃어요.
+    fileprivate enum Old {
+        /// 앞 판 이용 기록 파일이 듣는 로그인 알림 — 새 이름과 같이 보낸다
+        static let userNotification = Notification.Name("net.hiniki.cuelen.user")
+        /// 앞 판 문의 화면이 찾던 다리 이름·메시지 칸·받는 곳 — 다리는 둘 다 걸고, 메시지는 어느 칸이든 받는다
+        static let bridgeName = "CuelenBridge"
+        static let messageMark = "cuelen"
+        static let screenObject = "Cuelen"
+        /// 저장 자리(UserDefaults·Keychain). userKey·testKey는 이용 기록 파일과 나누는 자리
+        static let userKey = "cuelen.user"
+        static let testKey = "cuelen.test"
+        static let threadsService = "cuelen.threads"
+        static let threadsMovedPrefix = "cuelen.threads.moved."
+        static let outboxPrefix = "cuelen.outbox."
+    }
+}

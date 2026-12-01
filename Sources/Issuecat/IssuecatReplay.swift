@@ -1,0 +1,218 @@
+import UIKit
+
+/// IssueChat 앱 화면 녹화 — 화면이 바뀌면 1초에 한 장까지 화면 그림(JPEG)을 찍어 5초마다 보냅니다. UIKit만 씁니다. 파일 하나를 앱에 넣습니다.
+/// 행동 보내기(IssuecatUsage.swift)와 같은 방문 번호로 보내야 운영 화면에서 한 방문의 녹화와 한 일이 같이 보입니다.
+/// 비밀번호 칸(isSecureTextEntry)과 비밀번호·카드번호·일회용 코드 칸(textContentType)은 저절로, 그 밖에 가릴 뷰(카드번호·API 키를 보이는 라벨 등)는
+/// hide(_:)로 주면 그림을 만들 때 검게 칠합니다 — 그 글자는 기기 밖으로 나가지 않습니다.
+/// 받는 곳: https://issuecat.com/sdk/IssuecatReplay.swift 옛 이름 MunjaekokReplay: 앞 판 파일을 이 파일로 바꿔 넣으면 앱의 MunjaekokReplay 코드는 고치지 않아도 그대로 돕니다(맨 아래 별칭). 두 파일을 같이 두지는 않습니다.
+/// 화면 일은 화면 스레드(@MainActor)에서, 쌓기·보내기는 queue에서만 합니다(Swift 6: @unchecked Sendable).
+public final class IssuecatReplay: NSObject, @unchecked Sendable {
+    public static let shared = IssuecatReplay()
+
+    /// 찍는 간격(초). 화면이 안 바뀌면 그 장은 안 보냅니다.
+    public var interval: TimeInterval = 1
+    /// JPEG 화질(0~1). 낮을수록 작습니다.
+    public var quality: CGFloat = 0.3
+
+    private let queue = DispatchQueue(label: "issuecat.replay")
+    private var endpoint: URL?
+    private var app = ""
+    private var userAgent = ""
+    private var visit: () -> (device: String, session: String) = { ("", "") }
+    private var timer: Timer?
+    private var flushTimer: Timer?
+    private var pending: [[String: Any]] = []
+    private var seq = 0
+    private var stopped = false
+    private var lastJpeg = Data()
+    private var lastSize = CGSize.zero
+    private var screenName = ""
+    private var visitId = ""                                // 쌓인 장의 방문 번호(로그아웃으로 바뀌면 앞 장은 앞 방문으로)
+    private let hidden = NSHashTable<UIView>.weakObjects()
+    private var touches: TouchWatcher?
+
+    /// 앱이 켜질 때 한 번(행동 보내기와 같은 이름표). visit에는 `{ IssuecatUsage.shared.ids }`를 줍니다.
+    public func start(origin: String, installKey: String, app: String, userAgent: String,
+               visit: @escaping () -> (device: String, session: String)) {
+        endpoint = URL(string: "\(origin)/v1/ingest/t/\(installKey)/r")
+        self.app = app
+        self.userAgent = userAgent
+        self.visit = visit
+        DispatchQueue.main.async {
+            self.timer?.invalidate()
+            self.flushTimer?.invalidate()
+            self.timer = Timer.scheduledTimer(withTimeInterval: self.interval, repeats: true) { _ in MainActor.assumeIsolated { self.capture() } }
+            self.flushTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in self.flush() }
+        }
+    }
+
+    /// 녹화를 멈춥니다(다시 켜려면 start).
+    public func stop() {
+        DispatchQueue.main.async { self.timer?.invalidate(); self.timer = nil; self.flushTimer?.invalidate(); self.flushTimer = nil }
+        flush()
+    }
+
+    /// 그림에서 검게 칠할 뷰(카드번호·API 키를 보이는 칸·라벨). 뷰가 없어지면 저절로 빠집니다.
+    public func hide(_ view: UIView) { let v = MkSendBox(view); DispatchQueue.main.async { self.hidden.add(v.value) } }
+
+    /// 지금 화면 이름(행동의 화면 이름과 같게). 녹화 칸 위에 보입니다.
+    public func screen(_ name: String) { DispatchQueue.main.async { self.screenName = name } }
+
+    @MainActor private func keyWindow() -> UIWindow? {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive }
+            .flatMap { $0.windows }.first { $0.isKeyWindow }
+    }
+
+    /// 가릴 뷰: 비밀번호 칸·비밀번호/카드번호/일회용 코드 내용 종류 칸·hide로 준 뷰
+    @MainActor private func shouldHide(_ v: UIView) -> Bool {
+        if hidden.contains(v) { return true }
+        if let f = v as? UITextField {
+            if f.isSecureTextEntry { return true }
+            if let t = f.textContentType, [.password, .newPassword, .oneTimeCode, .creditCardNumber].contains(t) { return true }
+        }
+        if let t = v as? UITextView, let c = t.textContentType, [.password, .newPassword, .oneTimeCode, .creditCardNumber].contains(c) { return true }
+        return false
+    }
+
+    @MainActor private func hiddenRects(in window: UIWindow) -> [CGRect] {
+        var out: [CGRect] = []
+        var stack: [UIView] = [window]
+        while let v = stack.popLast() {
+            if v.isHidden || v.alpha < 0.01 { continue }
+            if shouldHide(v) { out.append(v.convert(v.bounds, to: window)); continue }
+            stack.append(contentsOf: v.subviews)
+        }
+        return out
+    }
+
+    /// 화면 스레드에서 한 장. 앞 장과 같으면 안 보냅니다.
+    @MainActor private func capture() {
+        guard !stopped, UIApplication.shared.applicationState == .active, let window = keyWindow() else { return }
+        if touches == nil || touches?.view !== window {
+            let w = TouchWatcher { began, p in self.touch(began, p) }
+            window.addGestureRecognizer(w)
+            touches = w
+        }
+        let size = window.bounds.size
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1                                    // 1점 = 1화소(선례와 같게)
+        let masks = hiddenRects(in: window)
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
+            UIColor.black.setFill()
+            for r in masks { ctx.fill(r) }
+        }
+        let t = Int(Date().timeIntervalSince1970 * 1000)
+        let name = screenName
+        let q = quality
+        let shot = MkSendBox(image)
+        queue.async {
+            let image = shot.value
+            self.roll()
+            guard let jpeg = image.jpegData(compressionQuality: q) else { return }
+            if jpeg == self.lastJpeg && size == self.lastSize { return }   // 화면이 안 바뀌었습니다
+            if size != self.lastSize {
+                self.pending.append(["type": 4, "timestamp": t, "data": ["width": size.width, "height": size.height, "href": name]])
+            }
+            self.lastJpeg = jpeg
+            self.lastSize = size
+            self.pending.append(["type": 2, "timestamp": t, "data": ["wireframes": [[
+                "id": 1, "x": 0, "y": 0, "width": size.width, "height": size.height, "type": "screenshot",
+                "base64": "data:image/jpeg;base64," + jpeg.base64EncodedString(),
+            ]]]])
+        }
+    }
+
+    private func touch(_ began: Bool, _ p: CGPoint) {
+        let t = Int(Date().timeIntervalSince1970 * 1000)
+        queue.async {
+            self.roll()
+            self.pending.append(["type": 3, "timestamp": t, "data": ["source": 2, "type": began ? 7 : 9, "id": 0, "x": p.x, "y": p.y]])
+        }
+    }
+
+    /// 쌓인 장을 보냅니다(5초마다 저절로, 앱이 뒤로 갈 때 불러도 됩니다).
+    public func flush() {
+        queue.async {
+            guard !self.stopped, !self.pending.isEmpty else { return }
+            let events = self.pending
+            self.pending.removeAll()
+            self.post(events, seq: self.seq, session: self.visitId)
+            self.seq += 1                                   // 조각 순번: 같은 순번을 다시 보내도 한 번만 저장됩니다
+        }
+    }
+
+    /// 방문이 바뀌었으면(로그아웃) 쌓인 장은 앞 방문으로 보내고, 새 방문은 순번 0·첫 장부터 다시 찍습니다. queue 안에서만 부릅니다.
+    private func roll() {
+        let now = visit().session
+        guard now != visitId else { return }
+        if !pending.isEmpty, !visitId.isEmpty { post(pending, seq: seq, session: visitId) }
+        pending.removeAll()
+        seq = 0
+        lastJpeg = Data()
+        lastSize = .zero
+        visitId = now
+    }
+
+    private func post(_ events: [[String: Any]], seq: Int, session: String) {
+        guard let endpoint, !session.isEmpty, var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
+        let times = events.compactMap { $0["timestamp"] as? Int }
+        parts.queryItems = [
+            .init(name: "s", value: session), .init(name: "w", value: session), .init(name: "q", value: String(seq)),
+            .init(name: "a", value: String(times.min() ?? 0)), .init(name: "b", value: String(times.max() ?? 0)),
+            .init(name: "app", value: app),
+        ]
+        guard let url = parts.url else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue(userAgent, forHTTPHeaderField: "user-agent")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: events)
+        let sent = MkSendBox(events)
+        URLSession.shared.dataTask(with: request) { _, response, _ in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            self.queue.async {
+                switch status {
+                case 401, 403:                              // 모르는 설치키·꺼진 서비스: 더 보내도 같습니다
+                    self.stopped = true
+                    self.pending.removeAll()
+                    DispatchQueue.main.async { self.timer?.invalidate() }
+                case 200..<300, 400, 413:                   // 받았거나, 이 조각은 받을 수 없어서 버립니다
+                    break
+                default:                                    // 인터넷 없음·408·429·5xx: 10초 뒤 같은 순번으로 다시
+                    self.queue.asyncAfter(deadline: .now() + 10) { if !self.stopped { self.post(sent.value, seq: seq, session: session) } }
+                }
+            }
+        }.resume()
+    }
+}
+
+/// 값을 다른 스레드로 넘기는 상자 — 넘긴 뒤에는 받은 쪽에서만 씁니다(Swift 6 모드에서도 함수 꼴을 그대로 두려고)
+private struct MkSendBox<T>: @unchecked Sendable { let value: T; init(_ v: T) { value = v } }
+
+/// 손가락이 닿고 뗀 자리만 적는 손짓 인식기 — 아무 손짓도 가로채지 않습니다(늘 「실패」로 끝납니다).
+private final class TouchWatcher: UIGestureRecognizer {
+    private let onTouch: (Bool, CGPoint) -> Void
+    public init(_ onTouch: @escaping (Bool, CGPoint) -> Void) {
+        self.onTouch = onTouch
+        super.init(target: nil, action: nil)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let t = touches.first { onTouch(true, t.location(in: view)) }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let t = touches.first { onTouch(false, t.location(in: view)) }
+        state = .failed
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+}
+
+// MARK: 옛 코드 호환 — 앞 판(옛 이름 Munjaekok) 앱 코드와 섞여도 돌게 하는 이름을 여기 모읍니다.
+
+/// 옛 이름(MunjaekokReplay) — 앞 판을 이 파일로 바꿔 넣어도 앱 코드가 그대로 돕니다
+public typealias MunjaekokReplay = IssuecatReplay
