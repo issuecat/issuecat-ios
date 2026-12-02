@@ -1,8 +1,13 @@
+#if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
-/// IssueChat 앱 화면 녹화 — 화면이 바뀌면 1초에 한 장까지 화면 그림(JPEG)을 찍어 5초마다 보냅니다. UIKit만 씁니다. 파일 하나를 앱에 넣습니다.
+/// Issuecat 앱 화면 녹화 — 화면이 바뀌면 1초에 한 장까지 화면 그림(JPEG)을 찍어 5초마다 보냅니다. 파일 하나를 앱에 넣습니다.
+/// iPhone·iPad(UIKit·SwiftUI)와 맥(AppKit·SwiftUI) 둘 다 이 파일 하나로 됩니다 — 맥은 앞에 있는 창의 내용(contentView)을 찍고, 손가락 대신 마우스 누름을 적습니다.
 /// 행동 보내기(IssuecatUsage.swift)와 같은 방문 번호로 보내야 운영 화면에서 한 방문의 녹화와 한 일이 같이 보입니다.
-/// 비밀번호 칸(isSecureTextEntry)과 비밀번호·카드번호·일회용 코드 칸(textContentType)은 저절로, 그 밖에 가릴 뷰(카드번호·API 키를 보이는 라벨 등)는
+/// 비밀번호 칸(iOS isSecureTextEntry, 맥 NSSecureTextField)과 비밀번호·카드번호·일회용 코드 칸(textContentType·contentType)은 저절로, 그 밖에 가릴 뷰(카드번호·API 키를 보이는 라벨 등)는
 /// hide(_:)로 주면 그림을 만들 때 검게 칠합니다 — 그 글자는 기기 밖으로 나가지 않습니다.
 /// 받는 곳: https://issuecat.com/sdk/IssuecatReplay.swift 옛 이름 MunjaekokReplay: 앞 판 파일을 이 파일로 바꿔 넣으면 앱의 MunjaekokReplay 코드는 고치지 않아도 그대로 돕니다(맨 아래 별칭). 두 파일을 같이 두지는 않습니다.
 /// 화면 일은 화면 스레드(@MainActor)에서, 쌓기·보내기는 queue에서만 합니다(Swift 6: @unchecked Sendable).
@@ -28,8 +33,14 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
     private var lastSize = CGSize.zero
     private var screenName = ""
     private var visitId = ""                                // 쌓인 장의 방문 번호(로그아웃으로 바뀌면 앞 장은 앞 방문으로)
+    private var fullVisit = ""                              // 녹화 상한(402)을 받은 방문 — 그 방문 동안은 안 보냅니다
+    #if canImport(UIKit)
     private let hidden = NSHashTable<UIView>.weakObjects()
     private var touches: TouchWatcher?
+    #elseif canImport(AppKit)
+    private let hidden = NSHashTable<NSView>.weakObjects()
+    private var clicks: Any?                                // 마우스 누름을 보는 앱 안 감시(NSEvent 로컬 모니터)
+    #endif
 
     /// 앱이 켜질 때 한 번(행동 보내기와 같은 이름표). visit에는 `{ IssuecatUsage.shared.ids }`를 줍니다.
     public func start(origin: String, installKey: String, app: String, userAgent: String,
@@ -52,11 +63,12 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
         flush()
     }
 
-    /// 그림에서 검게 칠할 뷰(카드번호·API 키를 보이는 칸·라벨). 뷰가 없어지면 저절로 빠집니다.
-    public func hide(_ view: UIView) { let v = MkSendBox(view); DispatchQueue.main.async { self.hidden.add(v.value) } }
-
     /// 지금 화면 이름(행동의 화면 이름과 같게). 녹화 칸 위에 보입니다.
     public func screen(_ name: String) { DispatchQueue.main.async { self.screenName = name } }
+
+    #if canImport(UIKit)
+    /// 그림에서 검게 칠할 뷰(카드번호·API 키를 보이는 칸·라벨). 뷰가 없어지면 저절로 빠집니다.
+    public func hide(_ view: UIView) { let v = MkSendBox(view); DispatchQueue.main.async { self.hidden.add(v.value) } }
 
     @MainActor private func keyWindow() -> UIWindow? {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -111,17 +123,109 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
             let image = shot.value
             self.roll()
             guard let jpeg = image.jpegData(compressionQuality: q) else { return }
-            if jpeg == self.lastJpeg && size == self.lastSize { return }   // 화면이 안 바뀌었습니다
-            if size != self.lastSize {
-                self.pending.append(["type": 4, "timestamp": t, "data": ["width": size.width, "height": size.height, "href": name]])
-            }
-            self.lastJpeg = jpeg
-            self.lastSize = size
-            self.pending.append(["type": 2, "timestamp": t, "data": ["wireframes": [[
-                "id": 1, "x": 0, "y": 0, "width": size.width, "height": size.height, "type": "screenshot",
-                "base64": "data:image/jpeg;base64," + jpeg.base64EncodedString(),
-            ]]]])
+            self.keep(jpeg, size: size, t: t, name: name)
         }
+    }
+    #elseif canImport(AppKit)
+    /// 그림에서 검게 칠할 뷰(카드번호·API 키를 보이는 칸·라벨). 뷰가 없어지면 저절로 빠집니다.
+    public func hide(_ view: NSView) { let v = MkSendBox(view); DispatchQueue.main.async { self.hidden.add(v.value) } }
+
+    /// 찍을 창: 앞에 있는(키) 창, 없으면 주 창. 앱이 숨었거나 창이 가려져 안 보이면 찍지 않습니다.
+    @MainActor private func keyWindow() -> NSWindow? {
+        let app = NSApplication.shared
+        guard !app.isHidden, let w = app.keyWindow ?? app.mainWindow, w.isVisible, w.occlusionState.contains(.visible) else { return nil }
+        return w
+    }
+
+    /// 가릴 뷰: 비밀번호 칸(NSSecureTextField)·비밀번호/일회용 코드 내용 종류 칸·hide로 준 뷰
+    @MainActor private func shouldHide(_ v: NSView) -> Bool {
+        if hidden.contains(v) || v is NSSecureTextField { return true }
+        if #available(macOS 11.0, *) {
+            let secret: [NSTextContentType] = [.password, .oneTimeCode]
+            if let f = v as? NSTextField, let t = f.contentType, secret.contains(t) { return true }
+            if let f = v as? NSTextView, let t = f.contentType, secret.contains(t) { return true }
+        }
+        return false
+    }
+
+    /// 가릴 칸의 자리(root 좌표, 위가 0)
+    @MainActor private func hiddenRects(in root: NSView) -> [CGRect] {
+        var out: [CGRect] = []
+        var stack: [NSView] = [root]
+        while let v = stack.popLast() {
+            if v.isHidden || v.alphaValue < 0.01 { continue }
+            if shouldHide(v) {
+                let r = v.convert(v.bounds, to: root)
+                out.append(root.isFlipped ? r : CGRect(x: r.minX, y: root.bounds.height - r.maxY, width: r.width, height: r.height))
+                continue
+            }
+            stack.append(contentsOf: v.subviews)
+        }
+        return out
+    }
+
+    /// 화면 스레드에서 한 장(창 내용, 1점 = 1화소). 앞 장과 같으면 안 보냅니다.
+    @MainActor private func capture() {
+        guard !stopped, let window = keyWindow(), let root = window.contentView else { return }
+        if clicks == nil {
+            // 앱 안의 마우스 누름만 봅니다(다른 앱의 입력은 보지 않습니다). 사건은 그대로 앱에 넘깁니다.
+            clicks = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { event in
+                MainActor.assumeIsolated { self.click(event) }
+                return event
+            }
+        }
+        let size = root.bounds.size
+        let w = Int(size.width.rounded()), h = Int(size.height.rounded())
+        guard w > 0, h > 0, let cached = root.bitmapImageRepForCachingDisplay(in: root.bounds) else { return }
+        root.cacheDisplay(in: root.bounds, to: cached)
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                         isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return }
+        rep.size = size
+        let masks = hiddenRects(in: root)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        let all = NSRect(origin: .zero, size: size)
+        window.backgroundColor.setFill()                    // 투명한 곳이 JPEG에서 검게 나오지 않게 창 바탕색을 먼저 깝니다
+        all.fill()
+        cached.draw(in: all)
+        NSColor.black.setFill()
+        for r in masks { NSRect(x: r.minX, y: size.height - r.maxY, width: r.width, height: r.height).fill() }   // 그림 좌표는 아래가 0
+        ctx.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+        let t = Int(Date().timeIntervalSince1970 * 1000)
+        let name = screenName
+        let q = quality
+        let shot = MkSendBox(rep)
+        queue.async {
+            self.roll()
+            guard let jpeg = shot.value.representation(using: .jpeg, properties: [.compressionFactor: q]) else { return }
+            self.keep(jpeg, size: size, t: t, name: name)
+        }
+    }
+
+    /// 마우스 누름·뗌을 녹화 그림 위 자리(창 내용 기준, 위가 0)로 적습니다 — 재생에서 손가락 누름과 같은 표시로 보입니다.
+    @MainActor private func click(_ event: NSEvent) {
+        guard !stopped, let window = event.window, window === keyWindow(), let root = window.contentView else { return }
+        let p = root.convert(event.locationInWindow, from: nil)
+        let y = root.isFlipped ? p.y : root.bounds.height - p.y
+        guard p.x >= 0, y >= 0, p.x <= root.bounds.width, y <= root.bounds.height else { return }
+        touch(event.type == .leftMouseDown, CGPoint(x: p.x, y: y))
+    }
+    #endif
+
+    /// 찍은 한 장을 쌓습니다(queue 안에서만). 앞 장과 같으면 버리고, 크기가 바뀌었으면 크기 줄을 먼저 쌓습니다.
+    private func keep(_ jpeg: Data, size: CGSize, t: Int, name: String) {
+        if jpeg == lastJpeg && size == lastSize { return }  // 화면이 안 바뀌었습니다
+        if size != lastSize {
+            pending.append(["type": 4, "timestamp": t, "data": ["width": size.width, "height": size.height, "href": name]])
+        }
+        lastJpeg = jpeg
+        lastSize = size
+        pending.append(["type": 2, "timestamp": t, "data": ["wireframes": [[
+            "id": 1, "x": 0, "y": 0, "width": size.width, "height": size.height, "type": "screenshot",
+            "base64": "data:image/jpeg;base64," + jpeg.base64EncodedString(),
+        ]]]])
     }
 
     private func touch(_ began: Bool, _ p: CGPoint) {
@@ -156,7 +260,7 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
     }
 
     private func post(_ events: [[String: Any]], seq: Int, session: String) {
-        guard let endpoint, !session.isEmpty, var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
+        guard let endpoint, !session.isEmpty, session != fullVisit, var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
         let times = events.compactMap { $0["timestamp"] as? Int }
         parts.queryItems = [
             .init(name: "s", value: session), .init(name: "w", value: session), .init(name: "q", value: String(seq)),
@@ -178,6 +282,9 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
                     self.stopped = true
                     self.pending.removeAll()
                     DispatchQueue.main.async { self.timer?.invalidate() }
+                case 402:                                   // 이달 녹화 상한: 이 방문 동안은 녹화를 보내지 않습니다(다음 방문은 다시 해 봅니다)
+                    self.fullVisit = session
+                    if self.visitId == session { self.pending.removeAll() }
                 case 200..<300, 400, 413:                   // 받았거나, 이 조각은 받을 수 없어서 버립니다
                     break
                 default:                                    // 인터넷 없음·408·429·5xx: 10초 뒤 같은 순번으로 다시
@@ -191,6 +298,7 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
 /// 값을 다른 스레드로 넘기는 상자 — 넘긴 뒤에는 받은 쪽에서만 씁니다(Swift 6 모드에서도 함수 꼴을 그대로 두려고)
 private struct MkSendBox<T>: @unchecked Sendable { let value: T; init(_ v: T) { value = v } }
 
+#if canImport(UIKit)
 /// 손가락이 닿고 뗀 자리만 적는 손짓 인식기 — 아무 손짓도 가로채지 않습니다(늘 「실패」로 끝납니다).
 private final class TouchWatcher: UIGestureRecognizer {
     private let onTouch: (Bool, CGPoint) -> Void
@@ -211,6 +319,7 @@ private final class TouchWatcher: UIGestureRecognizer {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
 }
+#endif
 
 // MARK: 옛 코드 호환 — 앞 판(옛 이름 Munjaekok) 앱 코드와 섞여도 돌게 하는 이름을 여기 모읍니다.
 

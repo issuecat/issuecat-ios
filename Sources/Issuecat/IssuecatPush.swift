@@ -2,7 +2,7 @@ import Foundation
 
 /// 받는 곳: https://issuecat.com/sdk/IssuecatPush.swift 옛 이름 MunjaekokPush: 앞 판 파일을 이 파일로 바꿔 넣으면 앱의 MunjaekokPush 코드는 고치지 않아도 그대로 돕니다(맨 아래 별칭). 두 파일을 같이 두지는 않습니다.
 /// 상담창을 앱이 직접 그릴 때만 씁니다 — 보통은 Issuecat.swift 한 파일이 이 일을 합니다.
-/// IssueChat 답 푸시 — 운영자가 답하면 IssueChat이 내 앱으로 「답이 왔어요」 푸시를 보냅니다. 앱은 기기 토큰을 대화에 등록하기만 합니다.
+/// Issuecat 답 푸시 — 운영자가 답하면 Issuecat이 내 앱으로 「답이 왔어요」 푸시를 보냅니다. 앱은 기기 토큰을 대화에 등록하기만 합니다.
 /// 서비스 설정 「앱 고객에게 푸시」에 내 APNs 키(.p8)를 먼저 올립니다. 주소·설치키는 IssuecatInbox의 값을 같이 씁니다.
 public enum IssuecatPush {
     public struct Registered: Decodable {
@@ -33,7 +33,7 @@ public enum IssuecatPush {
         let _: Removed = try await post(path: "/v1/ingest/threads/push/remove", body: ["installKey": IssuecatInbox.installKey, "token": token])
     }
 
-    /// 받은 푸시가 IssueChat 답 푸시인가 — 내 앱의 다른 푸시와 가를 때
+    /// 받은 푸시가 Issuecat 답 푸시인가 — 내 앱의 다른 푸시와 가를 때
     public static func isIssuecatPush(_ userInfo: [AnyHashable: Any]) -> Bool {
         ((userInfo["issuecat"] ?? userInfo[oldPushMark]) as? String) == "reply"
     }
