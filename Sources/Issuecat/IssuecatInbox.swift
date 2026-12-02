@@ -2,7 +2,7 @@ import Foundation
 
 /// 받는 곳: https://issuecat.com/sdk/IssuecatInbox.swift 옛 이름 MunjaekokInbox: 앞 판 파일을 이 파일로 바꿔 넣으면 앱의 MunjaekokInbox 코드는 고치지 않아도 그대로 돕니다(맨 아래 별칭). 두 파일을 같이 두지는 않습니다.
 /// 상담창을 앱이 직접 그릴 때만 씁니다 — 보통은 Issuecat.swift 한 파일이 이 일을 합니다.
-/// IssueChat 답 받기 — 앱이 보낸 신고의 운영자 답을 읽고, 답장하고, 새 답 수를 묻습니다. Foundation만 씁니다(iOS·macOS).
+/// Issuecat 답 받기 — 앱이 보낸 신고의 운영자 답을 읽고, 답장하고, 새 답 수를 묻습니다. Foundation만 씁니다(iOS·macOS).
 /// 신고를 보낼 때 받은(또는 만든) reportId·threadKey를 앱 저장소에 두고 여기에 넘깁니다. threadKey는 그 대화 하나만 여는 비밀입니다.
 public enum IssuecatInbox {
     public nonisolated(unsafe) static var origin = ""       // 앱이 켜질 때 한 번 정하고 읽기만 합니다(Swift 6 모드에서도 됩니다)

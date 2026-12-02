@@ -1,9 +1,11 @@
 import Foundation
 #if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
 #endif
 
-/// IssueChat 신고 보내기 — 앱 안의 「문제 신고」 단추가 부르는 파일 하나입니다. Foundation만 써서 iOS·macOS 둘 다 됩니다(화면 캡처는 UIKit이 있을 때만).
+/// Issuecat 신고 보내기 — 앱 안의 「문제 신고」 단추가 부르는 파일 하나입니다. iOS(UIKit)·macOS(AppKit) 둘 다 됩니다 — 화면 캡처 snapshot(hiding:)도 둘 다(맥은 앞에 있는 창의 내용).
 /// 상담창을 앱이 직접 그릴 때만 씁니다 — 보통은 Issuecat.swift의 Issuecat.open() 한 줄입니다. 받는 곳: https://issuecat.com/sdk/IssuecatReport.swift
 /// 옛 이름 MunjaekokReport: 앞 판 파일을 이 파일로 바꿔 넣으면 앱의 MunjaekokReport 코드는 고치지 않아도 그대로 돕니다(맨 아래 별칭). 두 파일을 같이 두지는 않습니다.
 /// configure는 앱이 켜질 때 한 번 하고 그 뒤에는 읽기만 합니다(Swift 6: @unchecked Sendable).
@@ -79,15 +81,16 @@ public final class IssuecatReport: @unchecked Sendable {
     ///  · shouldRetry(인터넷 없음 0 · 5xx · 429 rate_limited): retryDelay(attempt:)만큼 기다렸다가 같은 reportId로, maxRetries번까지
     ///  · 그 밖에는 멈춥니다: 429 quota_exceeded(서비스가 받을 수 있는 신고 수에 닿았습니다 — 운영자가 신고를 정리해야 합니다) · 401(설치키가 틀립니다) ·
     ///    403(요청에 Origin·Referer가 붙어 등록 도메인과 다릅니다 — domain_mismatch) · 400(글이 비었거나 모양이 틀립니다) · 413(몸이 너무 큽니다)
+    /// files: attach(…)가 준 번호들 — 로그·덤프·영상 같은 파일을 신고에 붙입니다(사진·파일 합쳐 10개, 파일 하나 40MB)
     public func send(summary: String, screenshot: Data? = nil, screen: String = "", email: String? = nil, context: [String: String] = [:],
-              reportId: String = UUID().uuidString.lowercased(), threadKey: String = IssuecatReport.newThreadKey(), done: ((Outcome) -> Void)? = nil) {
+              reportId: String = UUID().uuidString.lowercased(), threadKey: String = IssuecatReport.newThreadKey(), files: [String] = [], done: ((Outcome) -> Void)? = nil) {
         guard let endpoint else { let finish = MkSendBox(done); DispatchQueue.main.async { finish.value?(Outcome(status: 0, reportId: reportId, error: nil, retryAfter: nil, threadKey: threadKey)) }; return }
         var info: [String: String] = ["app": app, "device": Self.deviceModel(), "os": Self.osName()]
         if !appVersion.isEmpty { info["appVersion"] = appVersion }
         let ctx = info.merging(context) { _, mine in mine }                  // 앱이 정한 값이 먼저입니다
         var environment: [String: Any] = ["userAgent": userAgent, "platform": Self.osName()]
         if let lang = Locale.preferredLanguages.first { environment["language"] = lang }
-        #if canImport(UIKit)
+        #if canImport(UIKit) || canImport(AppKit)
         if let m = Self.screenMetrics() {
             environment["viewport"] = ["width": m.width, "height": m.height]
             environment["screen"] = ["width": m.width, "height": m.height, "pixelRatio": m.scale]
@@ -101,6 +104,7 @@ public final class IssuecatReport: @unchecked Sendable {
         ]
         if let email, !email.isEmpty { body["reporterEmail"] = email }
         if let screenshot { body["attachment"] = ["mime": "image/jpeg", "dataBase64": screenshot.base64EncodedString()] }
+        if !files.isEmpty { body["files"] = files }
         if let ids = visit?() { body["visit"] = ["anonId": ids.device, "sessionId": ids.session, "windowId": ids.session] }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -112,6 +116,25 @@ public final class IssuecatReport: @unchecked Sendable {
             let http = response as? HTTPURLResponse
             let outcome = MkSendBox(Outcome.of(status: http?.statusCode ?? 0, body: data, retryAfter: http?.value(forHTTPHeaderField: "Retry-After"), reportId: reportId, threadKey: threadKey))
             DispatchQueue.main.async { finish.value?(outcome.value) }
+        }.resume()
+    }
+
+    /// 파일 하나를 먼저 올리고 번호를 받습니다(send의 files에 넣습니다). 몸은 파일 그대로, 이름은 헤더. 종류는 가리지 않습니다.
+    /// done에는 번호가 옵니다 — 40MB를 넘으면(413) 또는 실패하면 nil. durationMs는 영상 길이(운영 화면 배지에만 씁니다).
+    public func attach(name: String, data: Data, mime: String = "application/octet-stream", durationMs: Int? = nil, done: @escaping (String?) -> Void) {
+        let finish = MkSendBox(done)                                         // 다른 스레드로 넘기는 상자(Swift 6 모드에서도 같은 꼴로 부릅니다)
+        guard let reports = endpoint, let url = URL(string: reports.absoluteString.replacingOccurrences(of: "/v1/ingest/reports", with: "/v1/ingest/files")) else { DispatchQueue.main.async { finish.value(nil) }; return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(mime, forHTTPHeaderField: "content-type")
+        request.setValue(installKey, forHTTPHeaderField: "x-issuecat-key")
+        request.setValue(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "file", forHTTPHeaderField: "x-issuecat-file")
+        if let durationMs { request.setValue(String(durationMs), forHTTPHeaderField: "x-issuecat-duration") }
+        request.setValue(userAgent, forHTTPHeaderField: "user-agent")
+        URLSession.shared.uploadTask(with: request, from: data) { body, response, _ in
+            let ok = (response as? HTTPURLResponse)?.statusCode == 201
+            let id = ok ? ((try? JSONSerialization.jsonObject(with: body ?? Data())) as? [String: Any])?["fileId"] as? String : nil
+            DispatchQueue.main.async { finish.value(id) }
         }.resume()
     }
 
@@ -133,12 +156,17 @@ public final class IssuecatReport: @unchecked Sendable {
         return "\(scheme)://\(path)"
     }
 
-    public static func deviceModel() -> String {                                   // 예: "iPhone17,1"(시뮬레이터는 흉내 내는 기기 이름)
+    public static func deviceModel() -> String {                                   // 예: "iPhone17,1", 맥은 "Mac16,10"(시뮬레이터는 흉내 내는 기기 이름)
         if let simulated = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] { return simulated }
+        #if os(macOS)
+        let key = "hw.model"                                                // 맥의 hw.machine은 CPU 이름(arm64)이라 기기 이름은 hw.model입니다
+        #else
+        let key = "hw.machine"
+        #endif
         var size = 0
-        sysctlbyname("hw.machine", nil, &size, nil, 0)
+        sysctlbyname(key, nil, &size, nil, 0)
         var buffer = [CChar](repeating: 0, count: max(size, 1))
-        sysctlbyname("hw.machine", &buffer, &size, nil, 0)
+        sysctlbyname(key, &buffer, &size, nil, 0)
         return String(decoding: buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
@@ -189,6 +217,61 @@ public final class IssuecatReport: @unchecked Sendable {
             }
             for quality in [0.7, 0.5, 0.3] as [CGFloat] {
                 if let data = image.jpegData(compressionQuality: quality), data.count <= maxBytes { return data }
+            }
+            scale /= 2
+        }
+        return nil
+    }
+    #elseif canImport(AppKit)
+    /// 화면 크기(점)·배율. 화면 스레드에서 부르면 지금 값, 다른 스레드면 마지막으로 화면 스레드에서 읽은 값입니다.
+    nonisolated(unsafe) private static var lastMetrics: (width: Int, height: Int, scale: Int)?
+    private static func screenMetrics() -> (width: Int, height: Int, scale: Int)? {
+        if Thread.isMainThread {
+            lastMetrics = MainActor.assumeIsolated {
+                guard let s = NSApplication.shared.keyWindow?.screen ?? NSScreen.main else { return nil }
+                return (Int(s.frame.width), Int(s.frame.height), Int(s.backingScaleFactor))
+            }
+        } else {
+            DispatchQueue.main.async { _ = screenMetrics() }
+        }
+        return lastMetrics
+    }
+
+    /// 지금 앞에 있는 창의 내용을 JPEG로 담습니다(신고 창이 뜨기 전에 화면 스레드에서 부릅니다). 가릴 뷰(비밀번호·카드 칸 등)는 hiding에 주면 찍는 동안만 숨깁니다.
+    /// 400KB를 넘으면 품질과 크기를 줄여 맞춥니다. 담지 못하면 nil — 화면 없이 보냅니다.
+    public static func snapshot(hiding: [NSView] = [], maxBytes: Int = 400_000) -> Data? {
+        if !Thread.isMainThread { return DispatchQueue.main.sync { snapshot(hiding: hiding, maxBytes: maxBytes) } }
+        let views = MkSendBox(hiding)
+        return MainActor.assumeIsolated { snapshotOnMain(hiding: views.value, maxBytes: maxBytes) }
+    }
+
+    @MainActor private static func snapshotOnMain(hiding: [NSView], maxBytes: Int) -> Data? {
+        let app = NSApplication.shared
+        guard let window = app.keyWindow ?? app.mainWindow, let root = window.contentView, root.bounds.width >= 1, root.bounds.height >= 1 else { return nil }
+        let hidden = hiding.map { ($0, $0.isHidden) }
+        hiding.forEach { $0.isHidden = true }
+        defer { hidden.forEach { $0.0.isHidden = $0.1 } }
+        // cacheDisplay는 지금 뷰 상태로 다시 그립니다 — 방금 숨긴(hiding) 뷰는 그림에서 빠집니다
+        guard let cached = root.bitmapImageRepForCachingDisplay(in: root.bounds) else { return nil }
+        root.cacheDisplay(in: root.bounds, to: cached)
+        let size = root.bounds.size
+        var scale = min(window.backingScaleFactor, 2)
+        for _ in 0..<4 {
+            let w = max(1, Int((size.width * scale).rounded())), h = max(1, Int((size.height * scale).rounded()))
+            guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                             isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                  let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+            rep.size = size
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            let all = NSRect(origin: .zero, size: size)
+            window.backgroundColor.setFill()                // 투명한 곳이 JPEG에서 검게 나오지 않게
+            all.fill()
+            cached.draw(in: all)
+            ctx.flushGraphics()
+            NSGraphicsContext.restoreGraphicsState()
+            for quality in [0.7, 0.5, 0.3] as [Double] {
+                if let data = rep.representation(using: .jpeg, properties: [.compressionFactor: quality]), data.count <= maxBytes { return data }
             }
             scale /= 2
         }

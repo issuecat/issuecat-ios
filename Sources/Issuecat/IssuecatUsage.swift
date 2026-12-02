@@ -1,6 +1,6 @@
 import Foundation
 
-/// IssueChat 이용 기록 보내기 — Foundation만 써서 iOS·macOS 둘 다 됩니다. 파일 하나를 앱에 넣습니다.
+/// Issuecat 이용 기록 보내기 — Foundation만 써서 iOS·macOS 둘 다 됩니다. 파일 하나를 앱에 넣습니다.
 /// 받는 곳: https://issuecat.com/sdk/IssuecatUsage.swift · 안내: https://issuecat.com/install/mobile/ios.md
 /// 옛 이름 Munjaekok: 앞 판 파일을 이 파일로 바꿔 넣으면 앱의 Munjaekok 코드는 고치지 않아도 그대로 돕니다(맨 아래 「옛 코드 호환」).
 /// 옛 파일(Munjaekok.swift)은 지웁니다 — 같이 두면 Xcode가 「ambiguous」·「invalid redeclaration」으로 멈춥니다.

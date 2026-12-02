@@ -1,15 +1,18 @@
-// IssueChat 문의 창 — 앱에 이 파일 하나를 넣고 한 줄로 엽니다. (iOS 15+, UIKit·SwiftUI 둘 다)
+// Issuecat 문의 창 — Swift Package(https://github.com/issuecat/issuecat-ios)로 넣고 한 줄로 엽니다. (iOS 15+, UIKit·SwiftUI 둘 다)
 //
 //   Issuecat.configure(installKey: "INSTALL_KEY")      // 앱이 켜질 때 한 번
 //   Issuecat.open()                                     // 「문의하기」 단추에서
 //
-// 화면(첫 화면·문의하기·문제 신고하기, 서비스 이름·색, 지난 문의, 답장)은 IssueChat이 웹에서 그대로 줍니다 — 운영 화면에서 바꾸면 앱을 다시 내지 않아도 바뀝니다.
+// 흔들어 신고(기본 켬): 휴대폰을 흔들면 신고 창(open(kind: "report"))이 지금 화면 그림을 싣고 열립니다 — Luciq(옛 Instabug)·Shake SDK처럼.
+//   iOS 시스템 흔들기(motionShake)라 시뮬레이터 Device › Shake에서도 열립니다. 끄려면 configure(…, shake: false).
+//
+// 화면(첫 화면·문의하기·문제 신고하기, 서비스 이름·색, 지난 문의, 답장)은 Issuecat이 웹에서 그대로 줍니다 — 운영 화면에서 바꾸면 앱을 다시 내지 않아도 바뀝니다.
 // 이 파일은 그 화면을 화면 전체 웹뷰로 띄우고, 앱 화면 그림·대화 열쇠·안 읽은 답 수·푸시 토큰·망이 끊겨 못 보낸 문의만 주고받습니다.
 // 사진 붙이기: 화면의 클립 단추를 누르면 이 파일이 iOS 사진 고르기(PHPickerViewController — 앱 권한이 필요 없음)를 띄웁니다. 한 번에 10장까지.
 //   「사진 찍기」 줄은 앱 Info.plist에 NSCameraUsageDescription이 있을 때만 보입니다 — 없으면 그 줄이 없어 앱이 닫히지 않습니다(따로 할 일 없음).
 //   웹뷰 기본 고르기는 쓰지 않습니다: 그 메뉴는 카메라 허락 글을 보지 않고 「사진 찍기」를 넣어, 글이 없는 앱에서 누르면 iOS가 앱을 닫습니다.
 // 받는 곳: https://issuecat.com/sdk/Issuecat.swift · 안내: https://issuecat.com/install/mobile/ios.md
-// 보낼 곳: configure에 baseURL을 빼면 IssueChat 운영 주소(https://issuecat.com)로 보냅니다 — 시험 서버·자기 서버를 쓰면 baseURL을 꼭 적으세요(위 주소들도 운영 주소 기준).
+// 보낼 곳: configure에 baseURL을 빼면 Issuecat 운영 주소(https://issuecat.com)로 보냅니다 — 시험 서버·자기 서버를 쓰면 baseURL을 꼭 적으세요(위 주소들도 운영 주소 기준).
 // 이용 기록(IssuecatUsage.swift)도 넣었다면 Issuecat.identify·Issuecat.reset 한 번으로 그쪽도 같이 바뀝니다.
 // 옛 이름 Cuelen: 앞 판 Cuelen.swift를 이 파일로 바꿔 넣으면 앱의 Cuelen.configure·Cuelen.open 같은 코드는 고치지 않아도 그대로 돕니다(맨 아래 「옛 코드 호환」).
 // 옛 파일(Cuelen.swift)은 지워요 — 같이 두면 Xcode가 「ambiguous」·「invalid redeclaration」으로 멈춰요.
@@ -22,7 +25,7 @@ import UIKit
 import WebKit
 
 public enum Issuecat {
-    public static let version = "1.1.0"
+    public static let version = "1.2.0"
 
     // MARK: 공개 API
 
@@ -33,7 +36,8 @@ public enum Issuecat {
     /// accent: 문의 창 강조색(앱 색, 예 "#0b6ef6"). accentDark: 어두운 화면에서만 쓸 색. 안 주면 운영 화면 서비스 설정의 색입니다.
     /// locale: 창의 말("ko"·"en"). 안 주면 앱이 지금 쓰는 말(Bundle.main.preferredLocalizations — 앱에 그 말의 지역화가 있어야 고릅니다).
     ///   글만 한국어이고 지역화(ko.lproj)가 없는 앱은 영어로 고를 수 있으니 locale: "ko"를 줍니다.
-    public static func configure(installKey: String, baseURL: URL = URL(string: "https://issuecat.com")!, app: String? = nil, capture: Bool = true, test: Bool = false, accent: String? = nil, accentDark: String? = nil, locale: String? = nil) {
+    /// shake: 흔들어 신고(기본 true) — 휴대폰을 흔들면 신고 창이 열립니다(1초에 한 번). false면 흔들어도 안 엽니다(open()은 그대로).
+    public static func configure(installKey: String, baseURL: URL = URL(string: "https://issuecat.com")!, app: String? = nil, capture: Bool = true, test: Bool = false, accent: String? = nil, accentDark: String? = nil, locale: String? = nil, shake: Bool = true) {
         onMain {
             state.installKey = installKey
             state.baseURL = baseURL
@@ -43,6 +47,8 @@ public enum Issuecat {
             state.accent = accent
             state.accentDark = accentDark
             state.locale = locale
+            state.shake = shake
+            if shake { ShakeHook.install() }
             // 이용 기록(IssuecatUsage.swift)에 시험 표시를 알린다 — 이 실행의 pid와 함께(지난 실행 값은 그쪽이 안 집는다)
             UserDefaults.standard.set(["on": test, "pid": Int(ProcessInfo.processInfo.processIdentifier)], forKey: Issuecat.Old.testKey)
             state.startForegroundWatch()
@@ -124,7 +130,7 @@ public enum Issuecat {
 
     /// 답 푸시 토큰(APNs 16진수면 platform "apns", Firebase로 받으면 "fcm"). 쥐고 있다가 보낸 문의마다 겁니다.
     /// 운영자가 서비스 설정 「앱 고객에게 푸시」에 그 열쇠를 아직 안 올렸으면 서버가 ready:false로 답합니다(등록은 됨, 푸시는 안 감) —
-    /// 그때 onPushReady에 false가 오고, 이 앱에서 한 번 콘솔에 「[IssueChat] 푸시 열쇠가 아직 없어요」를 찍습니다.
+    /// 그때 onPushReady에 false가 오고, 이 앱에서 한 번 콘솔에 「[Issuecat] 푸시 열쇠가 아직 없어요」를 찍습니다.
     public static func registerPush(token: String, platform: String = "apns") {
         onMain {
             state.pushToken = (token, platform)
@@ -141,7 +147,7 @@ public enum Issuecat {
     /// APNs 기기 토큰(Data)을 registerPush에 줄 16진수 글로.
     public static func hex(_ deviceToken: Data) -> String { deviceToken.map { String(format: "%02x", $0) }.joined() }
 
-    /// 받은 푸시가 IssueChat 답이면 그 신고 번호 — Issuecat.open(thread:)에 줍니다.
+    /// 받은 푸시가 Issuecat 답이면 그 신고 번호 — Issuecat.open(thread:)에 줍니다.
     public static func threadId(fromPush userInfo: [AnyHashable: Any]) -> String? {
         ((userInfo["issuecat"] ?? userInfo[oldPushMark]) as? String) == "reply" ? userInfo["threadId"] as? String : nil
     }
@@ -218,6 +224,8 @@ public enum Issuecat {
         var accent: String?
         var accentDark: String?
         var locale: String?
+        var shake = true
+        var lastShake = Date.distantPast
         weak var screen: ScreenController?
         private var watching = false
         /// 다른 기기에서 보낸 대화(확인 값으로 서버가 다시 만들어 준 열쇠)는 메모리에만 — Keychain에 남기지 않고 앱이 켜질 때·앞에 올 때 다시 받는다
@@ -404,7 +412,7 @@ public enum Issuecat {
             // 개발 빌드에서 한 번 알린다(Apptentive WebVewController.swift:89-100, BSD-3 방식 — 다만 멈추지 않고 글만): 카메라 허락 글이 없으면 「사진 찍기」 줄을 감춘다
             if !Self.warnedCamera, Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") == nil {
                 Self.warnedCamera = true
-                print("[IssueChat] Info.plist에 NSCameraUsageDescription이 없어 문의 창 사진 고르기에 「사진 찍기」 줄을 감춥니다(사진 보관함은 그대로). 카메라로 찍게 하려면 그 키를 넣으세요.")
+                print("[Issuecat] Info.plist에 NSCameraUsageDescription이 없어 문의 창 사진 고르기에 「사진 찍기」 줄을 감춥니다(사진 보관함은 그대로). 카메라로 찍게 하려면 그 키를 넣으세요.")
             }
             #endif
             screen = vc
@@ -455,7 +463,7 @@ public enum Issuecat {
                     vc?.send(["type": "photos", "id": id, "jpegs": jpegs.map { $0.base64EncodedString() }])
                 }
             case "open-url":
-                // 창 아래 IssueChat 표시 등: 문의 창 안에서 넘어가지 않게 바깥 브라우저로
+                // 창 아래 Issuecat 표시 등: 문의 창 안에서 넘어가지 않게 바깥 브라우저로
                 if let s = m["url"] as? String, let u = URL(string: s), u.scheme == "https" || u.scheme == "http" { UIApplication.shared.open(u) }
             default:
                 break
@@ -513,7 +521,7 @@ public enum Issuecat {
                 guard let ready = obj?["ready"] as? Bool else { return }
                 if !ready && !self.warnedNotReady {
                     self.warnedNotReady = true
-                    print("[IssueChat] 푸시 열쇠가 아직 없어요(ready:false) — 토큰은 등록됐지만 답 푸시는 안 가요. 운영자가 「설정」 → 「알림」 탭 → 「앱 고객에게 푸시」에 \(p.provider == "fcm" ? "FCM 서비스 계정" : "APNs 키(.p8)")를 올리면 가요.")
+                    print("[Issuecat] 푸시 열쇠가 아직 없어요(ready:false) — 토큰은 등록됐지만 답 푸시는 안 가요. 운영자가 「설정」 → 「알림」 탭 → 「앱 고객 푸시」 → 「앱 고객에게 푸시」에 \(p.provider == "fcm" ? "FCM 서비스 계정" : "APNs 키(.p8)")를 올리면 가요.")
                 }
                 self.pushReadyCallback?(ready)
             }
@@ -830,6 +838,44 @@ public enum Issuecat {
         weak var target: WKScriptMessageHandler?
         init(_ t: WKScriptMessageHandler) { target = t }
         func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) { target?.userContentController(c, didReceive: m) }
+    }
+}
+
+// MARK: 흔들어 신고 — UIWindow의 motionEnded를 한 번 바꿔 끼워(react-native-shake·Instabug와 같은 길) 시스템 흔들기를 받는다.
+// 원래 motionEnded(앱·다른 라이브러리 것)는 늘 먼저 그대로 부른다. shake: false면 받기만 하고 열지 않는다.
+
+extension Issuecat {
+    @MainActor fileprivate static func shook() {
+        guard state.shake, !state.installKey.isEmpty, state.screen == nil else { return }
+        let now = Date()
+        guard now.timeIntervalSince(state.lastShake) >= 1 else { return }   // 1초에 한 번
+        state.lastShake = now
+        state.open(thread: nil, kind: "report")
+    }
+}
+
+@MainActor private enum ShakeHook {
+    static var installed = false
+    static func install() {
+        guard !installed else { return }
+        installed = true
+        let cls: AnyClass = UIWindow.self
+        let original = #selector(UIResponder.motionEnded(_:with:))
+        let swapped = #selector(UIWindow.issuecat_motionEnded(_:with:))
+        guard let o = class_getInstanceMethod(cls, original), let s = class_getInstanceMethod(cls, swapped) else { return }
+        // UIWindow가 motionEnded를 따로 갖지 않으면(UIResponder 것을 물려받음) UIWindow에만 더한다 — UIResponder 전체를 바꾸지 않게
+        if class_addMethod(cls, original, method_getImplementation(s), method_getTypeEncoding(s)) {
+            class_replaceMethod(cls, swapped, method_getImplementation(o), method_getTypeEncoding(o))
+        } else {
+            method_exchangeImplementations(o, s)
+        }
+    }
+}
+
+extension UIWindow {
+    @objc fileprivate func issuecat_motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        issuecat_motionEnded(motion, with: event)   // 바꿔 끼운 뒤라 이것이 원래 motionEnded
+        if motion == .motionShake { Issuecat.shook() }
     }
 }
 
