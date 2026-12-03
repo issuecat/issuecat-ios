@@ -3,8 +3,10 @@
 //   Issuecat.configure(installKey: "INSTALL_KEY")      // 앱이 켜질 때 한 번
 //   Issuecat.open()                                     // 「문의하기」 단추에서
 //
-// 흔들어 신고(기본 켬): 휴대폰을 흔들면 신고 창(open(kind: "report"))이 지금 화면 그림을 싣고 열립니다 — Luciq(옛 Instabug)·Shake SDK처럼.
-//   iOS 시스템 흔들기(motionShake)라 시뮬레이터 Device › Shake에서도 열립니다. 끄려면 configure(…, shake: false).
+// 흔들어 신고(기본 켬): 휴대폰을 흔들면 화면 아래에 작은 시트가 먼저 뜹니다(스레드 Threads 앱 방식) — 제목·짧은 설명·「문제 신고하기」 단추·「흔들어서 문제 신고」 스위치.
+//   단추를 눌러야 신고 창(open(kind: "report"))이 흔든 순간의 화면 그림을 싣고 열립니다. 스위치를 끄면 이 기기에 저장해 앱을 다시 켜도 흔들어도 안 뜹니다(Issuecat.shakeToReport).
+//   iOS 시스템 흔들기(motionShake)에 더해, 기기에서는 가속도도 0.25초 넘게 계속 흔들었는지 봅니다(안드로이드·Sentry와 같은 Square Seismic 기준 — 살짝 움직인 것은 안 뜸, 권한 없음).
+//   가속도계가 없는 시뮬레이터는 시스템 흔들기만이라 Device › Shake에서도 뜹니다. 앱 전체에서 끄려면 configure(…, shake: false).
 //
 // 화면(첫 화면·문의하기·문제 신고하기, 서비스 이름·색, 지난 문의, 답장)은 Issuecat이 웹에서 그대로 줍니다 — 운영 화면에서 바꾸면 앱을 다시 내지 않아도 바뀝니다.
 // 이 파일은 그 화면을 화면 전체 웹뷰로 띄우고, 앱 화면 그림·대화 열쇠·안 읽은 답 수·푸시 토큰·망이 끊겨 못 보낸 문의만 주고받습니다.
@@ -17,6 +19,7 @@
 // 옛 이름 Cuelen: 앞 판 Cuelen.swift를 이 파일로 바꿔 넣으면 앱의 Cuelen.configure·Cuelen.open 같은 코드는 고치지 않아도 그대로 돕니다(맨 아래 「옛 코드 호환」).
 // 옛 파일(Cuelen.swift)은 지워요 — 같이 두면 Xcode가 「ambiguous」·「invalid redeclaration」으로 멈춰요.
 // Swift 5·6 언어 모드 둘 다 됩니다. 공개 함수는 어느 스레드에서 불러도 되고, 안에서는 화면 스레드(MainActor)에서만 일합니다.
+import CoreMotion
 import CryptoKit
 import Foundation
 import PhotosUI
@@ -25,7 +28,7 @@ import UIKit
 import WebKit
 
 public enum Issuecat {
-    public static let version = "1.2.0"
+    public static let version = "1.3.0"
 
     // MARK: 공개 API
 
@@ -36,8 +39,11 @@ public enum Issuecat {
     /// accent: 문의 창 강조색(앱 색, 예 "#0b6ef6"). accentDark: 어두운 화면에서만 쓸 색. 안 주면 운영 화면 서비스 설정의 색입니다.
     /// locale: 창의 말("ko"·"en"). 안 주면 앱이 지금 쓰는 말(Bundle.main.preferredLocalizations — 앱에 그 말의 지역화가 있어야 고릅니다).
     ///   글만 한국어이고 지역화(ko.lproj)가 없는 앱은 영어로 고를 수 있으니 locale: "ko"를 줍니다.
-    /// shake: 흔들어 신고(기본 true) — 휴대폰을 흔들면 신고 창이 열립니다(1초에 한 번). false면 흔들어도 안 엽니다(open()은 그대로).
-    public static func configure(installKey: String, baseURL: URL = URL(string: "https://issuecat.com")!, app: String? = nil, capture: Bool = true, test: Bool = false, accent: String? = nil, accentDark: String? = nil, locale: String? = nil, shake: Bool = true) {
+    /// shake: 흔들어 신고(기본 true) — 휴대폰을 흔들면 아래 시트가 뜨고, 그 안의 「문제 신고하기」로 신고 창이 열립니다. false면 흔들어도 아무것도 안 뜹니다(open()은 그대로).
+    ///   시트의 「흔들어서 문제 신고」 스위치는 앱을 쓰는 사람이 이 기기에서만 끄는 것입니다(Issuecat.shakeToReport) — 앱 설정 화면에 같은 스위치를 둘 수 있습니다.
+    /// shakeOffHint: 그 스위치를 끌 때 시트에 보일 한 줄 — 앱에서 신고하는 다른 길을 적습니다(예: "설정 › 고객센터 › 문제 신고에서 알릴 수 있어요").
+    ///   안 주면 「이제 흔들어도 이 창이 뜨지 않아요. 문제는 앱의 문의하기에서도 신고할 수 있어요.」(영어 화면은 영어로)
+    public static func configure(installKey: String, baseURL: URL = URL(string: "https://issuecat.com")!, app: String? = nil, capture: Bool = true, test: Bool = false, accent: String? = nil, accentDark: String? = nil, locale: String? = nil, shake: Bool = true, shakeOffHint: String? = nil) {
         onMain {
             state.installKey = installKey
             state.baseURL = baseURL
@@ -48,7 +54,9 @@ public enum Issuecat {
             state.accentDark = accentDark
             state.locale = locale
             state.shake = shake
+            state.shakeOffHint = shakeOffHint
             if shake { ShakeHook.install() }
+            ShakeMeter.sync()
             // 이용 기록(IssuecatUsage.swift)에 시험 표시를 알린다 — 이 실행의 pid와 함께(지난 실행 값은 그쪽이 안 집는다)
             UserDefaults.standard.set(["on": test, "pid": Int(ProcessInfo.processInfo.processIdentifier)], forKey: Issuecat.Old.testKey)
             state.startForegroundWatch()
@@ -64,10 +72,11 @@ public enum Issuecat {
     /// 로그인 전에 보낸 문의는 identify한 사람의 것으로 이어집니다(지난 문의·새 답 수·운영 화면 신고자).
     /// hash(선택): 내 서버가 서비스 비밀 키로 만든 확인 값(HMAC-SHA256(id)의 16진수). 주면 그 사람이 다른 기기(웹·다른 폰·데스크톱)에서 보낸 문의도
     ///   이 기기의 지난 문의·새 답 수에 이어집니다. 비밀 키는 앱에 넣지 않습니다 — 로그인할 때 내 서버에서 받은 값을 그대로 넘깁니다.
-    public static func identify(id: String, name: String? = nil, email: String? = nil, hash: String? = nil) {
+    /// avatar(선택): 회원 사진 주소(https). 운영 화면 얼굴 자리에 그 사진이 보입니다 — 없으면 이름 머리글자. company(선택): 회사 이름 — 고객 정보 칸에 「회사」로.
+    public static func identify(id: String, name: String? = nil, email: String? = nil, hash: String? = nil, avatar: String? = nil, company: String? = nil) {
         onMain {
             let changed = state.user?["id"] != id
-            state.user = ["id": id, "name": name, "email": email, "hash": hash].compactMapValues { $0 }
+            state.user = ["id": id, "name": name, "email": email, "hash": hash, "avatar": avatar, "company": company].compactMapValues { $0 }
             state.carryAnon()
             state.syncPerson()
             let saved = state.allThreads().map { ["reportId": $0.reportId, "threadKey": $0.threadKey] }
@@ -76,6 +85,17 @@ public enum Issuecat {
             if changed { state.refreshUnread() }
         }
     }
+
+    /// 흔들어 신고를 이 기기에서 켜 둘지(기본 true) — 앱을 쓰는 사람이 흔들면 뜨는 시트의 스위치로 바꾸는 값이고, 기기에 저장돼 앱을 다시 켜도 그대로입니다.
+    /// 앱 설정 화면에 「흔들어서 문제 신고」 스위치를 두려면 이 값을 읽고 씁니다. configure(shake: false)면 이 값과 상관없이 흔들어도 안 뜹니다.
+    public static var shakeToReport: Bool {
+        get { !UserDefaults.standard.bool(forKey: shakeOffKey) }
+        set {
+            UserDefaults.standard.set(!newValue, forKey: shakeOffKey)
+            onMain { ShakeMeter.sync() }   // 껐으면 가속도도 멈춘다
+        }
+    }
+    fileprivate static let shakeOffKey = "issuecat.shake.off"
 
     /// 로그아웃 때: 손님 정보·이 기기의 대화 열쇠·안 읽은 수를 지우고, 푸시 토큰을 이 서비스의 대화에서 뺍니다 — 다음 사람에게 앞사람 대화가 보이지 않게.
     /// 이용 기록(IssuecatUsage.swift)을 같은 앱에 넣었으면 그쪽 reset도 같이 됩니다.
@@ -225,8 +245,12 @@ public enum Issuecat {
         var accentDark: String?
         var locale: String?
         var shake = true
+        var shakeOffHint: String?
         var lastShake = Date.distantPast
+        /// 키보드가 떠 있나 — 글을 쓰는 중에 흔들면 iOS가 「실행 취소」 창을 띄우니 그때는 시트를 안 띄운다(두 창이 겹치지 않게)
+        var keyboardUp = false
         weak var screen: ScreenController?
+        weak var sheet: ShakeSheet?
         private var watching = false
         /// 다른 기기에서 보낸 대화(확인 값으로 서버가 다시 만들어 준 열쇠)는 메모리에만 — Keychain에 남기지 않고 앱이 켜질 때·앞에 올 때 다시 받는다
         private var personThreads: [SavedThread] = []
@@ -310,10 +334,17 @@ public enum Issuecat {
                     Issuecat.state.refreshUnread()
                     Issuecat.state.flushOutbox()
                     Issuecat.state.syncPerson()   // 다른 기기에서 그사이 보낸 문의
+                    ShakeMeter.sync()
                 }
             }
+            NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { Issuecat.state.keyboardUp = true }
+            }
+            NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { Issuecat.state.keyboardUp = false }
+            }
             NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { Issuecat.state.stopPolling() }
+                MainActor.assumeIsolated { Issuecat.state.stopPolling(); ShakeMeter.stop() }   // 뒤에 있는 동안 가속도는 안 받는다
             }
         }
 
@@ -390,7 +421,8 @@ public enum Issuecat {
             return accent
         }
 
-        func open(thread: String?, kind: String?, view: String? = nil) {
+        /// shot: 흔든 순간 찍어 둔 앱 화면(시트가 덮기 전) — 없으면 지금 화면을 찍는다
+        func open(thread: String?, kind: String?, view: String? = nil, shot preShot: String? = nil) {
             guard !installKey.isEmpty else { assertionFailure("Issuecat.configure(installKey:)를 먼저 부르세요"); return }
             if let s = screen {
                 // 이미 열려 있으면(빠르게 두 번 눌러도 창은 하나) 그 자리로 옮긴다
@@ -400,7 +432,7 @@ public enum Issuecat {
                 return
             }
             guard let top = Self.topController() else { return }
-            let shot = capture ? Self.snapshot(top.view.window) : nil   // 문의 창이 덮기 전의 앱 화면
+            let shot = capture ? (preShot ?? Self.snapshot(top.view.window)) : nil   // 문의 창이 덮기 전의 앱 화면
             var c = cfg(thread: thread, kind: kind)
             if let v = view { c["view"] = v }
             let json = (try? JSONSerialization.data(withJSONObject: c)) ?? Data()
@@ -665,6 +697,8 @@ public enum Issuecat {
 
         func send(_ m: [String: Any]) {
             guard let data = try? JSONSerialization.data(withJSONObject: m), let s = String(data: data, encoding: .utf8) else { return }
+            loadViewIfNeeded()   // 막 띄운 창(아직 화면을 안 만든 때)에 보내도 죽지 않게
+            guard let web else { return }
             web.evaluateJavaScript(Issuecat.receiveJS(s), completionHandler: nil)
         }
 
@@ -841,41 +875,265 @@ public enum Issuecat {
     }
 }
 
-// MARK: 흔들어 신고 — UIWindow의 motionEnded를 한 번 바꿔 끼워(react-native-shake·Instabug와 같은 길) 시스템 흔들기를 받는다.
-// 원래 motionEnded(앱·다른 라이브러리 것)는 늘 먼저 그대로 부른다. shake: false면 받기만 하고 열지 않는다.
+// MARK: 흔들어 신고 — UIWindow의 motionEnded를 한 번 바꿔 끼워(react-native-shake·Instabug·Sentry와 같은 길) 시스템 흔들기를 받는다.
+// 원래 motionEnded(앱·다른 라이브러리 것)는 늘 먼저 그대로 부른다. shake: false거나 앱 쓰는 사람이 스위치를 껐으면 받기만 하고 아무것도 안 띄운다.
+// 흔들면 바로 신고 창이 아니라 아래 시트(ShakeSheet)부터 — 스레드(Threads) 앱의 「Report a technical problem」 시트 방식.
 
 extension Issuecat {
     @MainActor fileprivate static func shook() {
-        guard state.shake, !state.installKey.isEmpty, state.screen == nil else { return }
+        guard state.shake, shakeToReport, !state.installKey.isEmpty, state.screen == nil, state.sheet == nil, !state.keyboardUp, ShakeMeter.confirmed() else { return }
         let now = Date()
         guard now.timeIntervalSince(state.lastShake) >= 1 else { return }   // 1초에 한 번
         state.lastShake = now
-        state.open(thread: nil, kind: "report")
+        guard let top = State.topController() else { return }
+        // 신고에 실을 그림은 흔든 순간의 앱 화면 — 시트가 덮기 전에 찍어 둔다
+        let shot = state.capture ? State.snapshot(top.view.window) : nil
+        let sheet = ShakeSheet(shot: shot)
+        state.sheet = sheet
+        top.present(sheet, animated: true)
     }
-}
 
-@MainActor private enum ShakeHook {
-    static var installed = false
-    static func install() {
-        guard !installed else { return }
-        installed = true
-        let cls: AnyClass = UIWindow.self
-        let original = #selector(UIResponder.motionEnded(_:with:))
-        let swapped = #selector(UIWindow.issuecat_motionEnded(_:with:))
-        guard let o = class_getInstanceMethod(cls, original), let s = class_getInstanceMethod(cls, swapped) else { return }
-        // UIWindow가 motionEnded를 따로 갖지 않으면(UIResponder 것을 물려받음) UIWindow에만 더한다 — UIResponder 전체를 바꾸지 않게
-        if class_addMethod(cls, original, method_getImplementation(s), method_getTypeEncoding(s)) {
-            class_replaceMethod(cls, swapped, method_getImplementation(o), method_getTypeEncoding(o))
-        } else {
-            method_exchangeImplementations(o, s)
+    /// 앱 색(#rgb·#rrggbb) → UIColor. 어두운 색이 따로 있으면 화면 밝기에 따라 바뀌는 색
+    @MainActor fileprivate static func accentColor() -> UIColor? {
+        func parse(_ s: String?) -> UIColor? {
+            guard var h = s?.trimmingCharacters(in: .whitespaces), h.hasPrefix("#") else { return nil }
+            h.removeFirst()
+            if h.count == 3 { h = h.map { "\($0)\($0)" }.joined() }
+            guard h.count == 6, let v = UInt32(h, radix: 16) else { return nil }
+            return UIColor(red: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255, alpha: 1)
+        }
+        let light = parse(state.accent), dark = parse(state.accentDark)
+        guard let any = light ?? dark else { return nil }
+        guard let d = dark else { return any }
+        return UIColor { $0.userInterfaceStyle == .dark ? d : (light ?? d) }
+    }
+
+    /// 흔들면 뜨는 아래 시트: 제목·짧은 설명·「문제 신고하기」(눌러야 신고 창)·「흔들어서 문제 신고」 스위치(끄면 이 기기에 저장)·끌 때 다른 길 한 줄.
+    /// 꼴은 스레드(Threads) 앱의 흔들기 시트, 그리기는 iOS 기본 시트(UISheetPresentationController — 손잡이·아래로 쓸어 닫기·어두운 화면을 시스템이 맡음).
+    fileprivate final class ShakeSheet: UIViewController {
+        let shot: String?
+        private let hint = UILabel()
+        private let stack = UIStackView()
+
+        init(shot: String?) {
+            self.shot = shot
+            super.init(nibName: nil, bundle: nil)
+            modalPresentationStyle = .pageSheet
+        }
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .systemBackground
+            let ko = Issuecat.korean
+
+            let title = UILabel()
+            title.text = ko ? "앱에 문제가 있나요?" : "Something not working?"
+            title.font = UIFontMetrics(forTextStyle: .title3).scaledFont(for: .systemFont(ofSize: 20, weight: .bold))
+            title.adjustsFontForContentSizeCategory = true
+            title.numberOfLines = 0
+            title.textAlignment = .center
+
+            let body = UILabel()
+            body.text = ko ? "지금 화면과 함께 알려 주시면 확인해서 고칠게요." : "Tell us with a picture of this screen and we'll look into it."
+            body.font = .preferredFont(forTextStyle: .subheadline)
+            body.adjustsFontForContentSizeCategory = true
+            body.textColor = .secondaryLabel
+            body.numberOfLines = 0
+            body.textAlignment = .center
+
+            var conf = UIButton.Configuration.filled()
+            conf.title = ko ? "문제 신고하기" : "Report a problem"
+            conf.cornerStyle = .large
+            conf.buttonSize = .large
+            if let c = Issuecat.accentColor() { conf.baseBackgroundColor = c }
+            let report = UIButton(configuration: conf, primaryAction: UIAction { [weak self] _ in self?.go("report") })
+            report.accessibilityIdentifier = "issuecat-shake-report"
+            report.heightAnchor.constraint(greaterThanOrEqualToConstant: 50).isActive = true
+
+            // 스레드 시트의 「악용·스팸 신고는 여기 아님」 줄 자리: 이 창은 문제 신고, 궁금한 점·요청은 문의하기(Issuecat은 두 갈래를 나눈다)
+            var askConf = UIButton.Configuration.plain()
+            askConf.title = ko ? "궁금한 점이나 요청은 문의하기로 ›" : "Questions or requests? Contact us ›"
+            askConf.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
+                var a = a
+                a.font = UIFont.preferredFont(forTextStyle: .footnote)
+                return a
+            }
+            askConf.baseForegroundColor = .secondaryLabel
+            let ask = UIButton(configuration: askConf, primaryAction: UIAction { [weak self] _ in self?.go("inquiry") })
+            ask.accessibilityIdentifier = "issuecat-shake-inquiry"
+
+            let label = UILabel()
+            label.text = ko ? "흔들어서 문제 신고" : "Shake phone to report a problem"
+            label.font = .preferredFont(forTextStyle: .body)
+            label.adjustsFontForContentSizeCategory = true
+            label.numberOfLines = 0
+            let toggle = UISwitch()
+            toggle.isOn = Issuecat.shakeToReport
+            toggle.accessibilityLabel = label.text
+            toggle.accessibilityIdentifier = "issuecat-shake-toggle"
+            if let c = Issuecat.accentColor() { toggle.onTintColor = c }
+            toggle.addAction(UIAction { [weak self, weak toggle] _ in self?.toggled(toggle?.isOn ?? true) }, for: .valueChanged)
+            let row = UIStackView(arrangedSubviews: [label, toggle])
+            row.alignment = .center
+            row.spacing = 12
+
+            hint.text = Issuecat.state.shakeOffHint ?? (ko ? "이제 흔들어도 이 창이 뜨지 않아요. 문제는 앱의 문의하기에서도 신고할 수 있어요." : "Shaking won't open this anymore. You can still report a problem from the app's contact menu.")
+            hint.font = .preferredFont(forTextStyle: .footnote)
+            hint.adjustsFontForContentSizeCategory = true
+            hint.textColor = .secondaryLabel
+            hint.numberOfLines = 0
+            hint.isHidden = toggle.isOn
+            hint.accessibilityIdentifier = "issuecat-shake-hint"
+
+            let line = UIView()
+            line.backgroundColor = .separator
+            line.heightAnchor.constraint(equalToConstant: 1 / max(1, UIScreen.main.scale)).isActive = true
+
+            for v in [title, body, report, ask, line, row, hint] { stack.addArrangedSubview(v) }
+            stack.axis = .vertical
+            stack.spacing = 12
+            stack.setCustomSpacing(6, after: title)
+            stack.setCustomSpacing(20, after: body)
+            stack.setCustomSpacing(4, after: report)
+            stack.setCustomSpacing(12, after: ask)
+            stack.setCustomSpacing(14, after: line)
+            stack.setCustomSpacing(6, after: row)
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(stack)
+            let g = view.safeAreaLayoutGuide
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 32),
+                stack.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 24),
+                stack.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -24),
+            ])
+
+            if let sheet = sheetPresentationController {
+                sheet.prefersGrabberVisible = true
+                if #available(iOS 16.0, *) {
+                    // 내용 높이만큼(글자 크기·끌 때 한 줄이 바뀌면 다시 잰다)
+                    sheet.detents = [.custom(identifier: .init("issuecat.shake")) { [weak self] ctx in
+                        guard let self else { return nil }
+                        return min(ctx.maximumDetentValue, self.fittingHeight())
+                    }]
+                } else {
+                    sheet.detents = [.medium()]
+                }
+            }
+            // 아이패드(넓은 화면)는 가운데 뜨는 시트라 높이 단계가 안 먹는다 — 내용 크기를 알린다
+            preferredContentSize = CGSize(width: 440, height: fittingHeight(width: 440 - 48) + 20)
+        }
+
+        /// 시트 높이: 위 여백 + 내용 + 아래 여백(안전 영역은 시스템이 더한다)
+        private func fittingHeight(width given: CGFloat? = nil) -> CGFloat {
+            let width = given ?? max(200, view.bounds.width - 48)
+            let h = stack.systemLayoutSizeFitting(CGSize(width: width, height: 0), withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel).height
+            return 32 + h + 20
+        }
+
+        private func toggled(_ on: Bool) {
+            Issuecat.shakeToReport = on
+            UIView.animate(withDuration: 0.2) { self.hint.isHidden = on; self.stack.layoutIfNeeded() }
+            if #available(iOS 16.0, *), let sheet = sheetPresentationController {
+                sheet.animateChanges { sheet.invalidateDetents() }
+            }
+        }
+
+        /// 「문제 신고하기」→ 신고 갈래, 「문의하기로」→ 문의 갈래. 시트가 다 내려간 뒤 흔든 순간의 그림을 싣고 연다
+        private var leaving = false
+        private func go(_ kind: String) {
+            // 빠르게 두 번 눌러도 신고 창은 한 번만 연다(두 번째 열기가 아직 준비 전인 창에 말을 보내 앱이 죽었다 — 12/03 시뮬레이터)
+            guard !leaving else { return }
+            leaving = true
+            let shot = self.shot
+            dismiss(animated: true) {
+                MainActor.assumeIsolated { Issuecat.state.open(thread: nil, kind: kind, shot: shot) }
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            if Issuecat.state.sheet === self { Issuecat.state.sheet = nil }
         }
     }
 }
 
-extension UIWindow {
-    @objc fileprivate func issuecat_motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
-        issuecat_motionEnded(motion, with: event)   // 바꿔 끼운 뒤라 이것이 원래 motionEnded
-        if motion == .motionShake { Issuecat.shook() }
+/// 기기에서 흔들기를 한 번 더 본다 — 시스템 흔들기(motionShake)는 살짝 흔들어도 와서(12/03 사장님 신고 d129901f), 가속도가 정말 흔든 꼴인지 같이 본다.
+/// 판정은 Square Seismic ShakeDetector(Apache-2.0, square/seismic 1.0.3 library/src/main/java/com/squareup/seismic/ShakeDetector.java:21-226) 그대로 —
+/// sentry-java SentryShakeDetector(MIT)와 이 파일의 Kotlin 판도 같은 값: 0.25~0.5초 동안 표본의 3/4 이상이 13 m/s²(중력 포함, Seismic MEDIUM)를 넘어야.
+/// 고친 곳: CoreMotion 가속도(g 단위 → m/s²), 초당 50번, 앱이 앞에 있고 흔들어 신고가 켜졌을 때만. 가속도에는 권한이 필요 없다.
+/// 가속도계가 없으면(시뮬레이터) 시스템 흔들기만 본다 — Device › Shake 시험이 그대로 된다.
+extension Issuecat {
+    @MainActor fileprivate enum ShakeMeter {
+        static let motion = CMMotionManager()
+        private static var samples: [(t: TimeInterval, on: Bool)] = []
+        private static var accelerating = 0
+        private static var lastHit: TimeInterval = -1000
+        private static let threshold = 13.0, window = 0.5, minSamples = 4
+
+        /// 지금 받아야 하나에 맞춰 켜고 끈다(configure·스위치·앞으로 올 때)
+        static func sync() {
+            guard motion.isAccelerometerAvailable else { return }
+            let want = Issuecat.state.shake && Issuecat.shakeToReport && !Issuecat.state.installKey.isEmpty && UIApplication.shared.applicationState != .background
+            if !want { return stop() }
+            guard !motion.isAccelerometerActive else { return }
+            motion.accelerometerUpdateInterval = 1.0 / 50
+            motion.startAccelerometerUpdates(to: .main) { data, _ in
+                guard let d = data else { return }
+                let t = d.timestamp, a = d.acceleration
+                MainActor.assumeIsolated { add(t, (a.x * a.x + a.y * a.y + a.z * a.z) * 9.80665 * 9.80665) }
+            }
+        }
+
+        static func stop() {
+            if motion.isAccelerometerActive { motion.stopAccelerometerUpdates() }
+            samples.removeAll()
+            accelerating = 0
+        }
+
+        private static func add(_ t: TimeInterval, _ magnitude2: Double) {
+            let on = magnitude2 > threshold * threshold
+            samples.append((t, on))
+            if on { accelerating += 1 }
+            // 0.5초보다 오래된 표본은 버리되 4개는 남긴다
+            while samples.count > minSamples, t - samples[0].t > window { if samples.removeFirst().on { accelerating -= 1 } }
+            let n = samples.count
+            guard t - samples[0].t >= window / 2, accelerating >= (n >> 1) + (n >> 2) else { return }
+            lastHit = t
+            samples.removeAll()
+            accelerating = 0
+        }
+
+        /// 시스템 흔들기가 왔을 때: 최근 1.5초 안에 정말 흔든 꼴이 있었나(가속도계가 없으면 늘 그렇다고 본다)
+        static func confirmed() -> Bool {
+            !motion.isAccelerometerAvailable || ProcessInfo.processInfo.systemUptime - lastHit < 1.5
+        }
+    }
+}
+
+// UIWindow.motionEnded 바꿔 끼우기 — sentry-cocoa 9.36.0 SentryShakeDetector(MIT, getsentry/sentry-cocoa)를 옮겨 고침.
+// 원래 구현은 꼭 원래 이름(motionEnded:withEvent:)으로 부른다: UIResponder 기본 구현은 받은 이름을 그대로 다음 응답자(UIApplication)에게
+// 넘기므로, 바꾼 이름으로 부르면 앱이 그 이름을 몰라 죽는다(12/03 iOS 26.5 시뮬레이터에서 흔들자 doesNotRecognizeSelector로 죽음).
+@MainActor private enum ShakeHook {
+    static var installed = false
+    nonisolated(unsafe) static var original: IMP?
+    static func install() {
+        guard !installed else { return }
+        let cls: AnyClass = UIWindow.self
+        let selector = #selector(UIResponder.motionEnded(_:with:))
+        guard let inherited = class_getInstanceMethod(cls, selector) else { return }
+        // UIWindow가 물려받기만 했으면 UIWindow에 먼저 더해, UIResponder 전체가 아니라 UIWindow 것만 바꾼다
+        class_addMethod(cls, selector, method_getImplementation(inherited), method_getTypeEncoding(inherited))
+        guard let own = class_getInstanceMethod(cls, selector) else { return }
+        let block: @convention(block) (UIWindow, UIEvent.EventSubtype, UIEvent?) -> Void = { window, motion, event in
+            if let original = ShakeHook.original {
+                typealias MotionEnded = @convention(c) (AnyObject, Selector, UIEvent.EventSubtype, UIEvent?) -> Void
+                unsafeBitCast(original, to: MotionEnded.self)(window, selector, motion, event)
+            }
+            if motion == .motionShake { MainActor.assumeIsolated { Issuecat.shook() } }
+        }
+        original = method_setImplementation(own, imp_implementationWithBlock(block))
+        installed = true
     }
 }
 
