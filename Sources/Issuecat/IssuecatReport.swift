@@ -59,12 +59,13 @@ public final class IssuecatReport: @unchecked Sendable {
     private var app = ""
     private var appVersion = ""
     private var userAgent = ""
-    private var visit: (() -> (device: String, session: String))?
+    private var visit: (@Sendable () -> (device: String, session: String))?
 
     /// 앱이 켜질 때 한 번. app은 행동 보내기(IssuecatUsage.swift)와 같은 이름표를 씁니다. visit에 `{ IssuecatUsage.shared.ids }`를 주면
     /// 운영자가 신고에서 이 고객의 신고 전 행동 기록으로 바로 갑니다(행동 보내기를 안 붙였으면 주지 않아도 됩니다).
+    /// visit은 send를 부른 스레드에서 불립니다 — 그래서 @Sendable(Swift 6 모드 앱의 @MainActor 안에서 써도 화면 스레드 것으로 굳지 않음).
     public func configure(origin: String, installKey: String, app: String, userAgent: String, appVersion: String = "",
-                   visit: (() -> (device: String, session: String))? = nil) {
+                   visit: (@Sendable () -> (device: String, session: String))? = nil) {
         self.endpoint = URL(string: "\(origin)/v1/ingest/reports")
         self.installKey = installKey
         self.app = app
@@ -83,8 +84,8 @@ public final class IssuecatReport: @unchecked Sendable {
     ///    403(요청에 Origin·Referer가 붙어 등록 도메인과 다릅니다 — domain_mismatch) · 400(글이 비었거나 모양이 틀립니다) · 413(몸이 너무 큽니다)
     /// files: attach(…)가 준 번호들 — 로그·덤프·영상 같은 파일을 신고에 붙입니다(사진·파일 합쳐 10개, 파일 하나 40MB)
     public func send(summary: String, screenshot: Data? = nil, screen: String = "", email: String? = nil, context: [String: String] = [:],
-              reportId: String = UUID().uuidString.lowercased(), threadKey: String = IssuecatReport.newThreadKey(), files: [String] = [], done: ((Outcome) -> Void)? = nil) {
-        guard let endpoint else { let finish = MkSendBox(done); DispatchQueue.main.async { finish.value?(Outcome(status: 0, reportId: reportId, error: nil, retryAfter: nil, threadKey: threadKey)) }; return }
+              reportId: String = UUID().uuidString.lowercased(), threadKey: String = IssuecatReport.newThreadKey(), files: [String] = [], done: (@MainActor (Outcome) -> Void)? = nil) {
+        guard let endpoint else { let finish = MkSendBox(done); DispatchQueue.main.async { MainActor.assumeIsolated { finish.value?(Outcome(status: 0, reportId: reportId, error: nil, retryAfter: nil, threadKey: threadKey)) } }; return }
         var info: [String: String] = ["app": app, "device": Self.deviceModel(), "os": Self.osName()]
         if !appVersion.isEmpty { info["appVersion"] = appVersion }
         let ctx = info.merging(context) { _, mine in mine }                  // 앱이 정한 값이 먼저입니다
@@ -115,15 +116,15 @@ public final class IssuecatReport: @unchecked Sendable {
         URLSession.shared.dataTask(with: request) { data, response, _ in
             let http = response as? HTTPURLResponse
             let outcome = MkSendBox(Outcome.of(status: http?.statusCode ?? 0, body: data, retryAfter: http?.value(forHTTPHeaderField: "Retry-After"), reportId: reportId, threadKey: threadKey))
-            DispatchQueue.main.async { finish.value?(outcome.value) }
+            DispatchQueue.main.async { MainActor.assumeIsolated { finish.value?(outcome.value) } }
         }.resume()
     }
 
     /// 파일 하나를 먼저 올리고 번호를 받습니다(send의 files에 넣습니다). 몸은 파일 그대로, 이름은 헤더. 종류는 가리지 않습니다.
     /// done에는 번호가 옵니다 — 40MB를 넘으면(413) 또는 실패하면 nil. durationMs는 영상 길이(운영 화면 배지에만 씁니다).
-    public func attach(name: String, data: Data, mime: String = "application/octet-stream", durationMs: Int? = nil, done: @escaping (String?) -> Void) {
+    public func attach(name: String, data: Data, mime: String = "application/octet-stream", durationMs: Int? = nil, done: @escaping @MainActor (String?) -> Void) {
         let finish = MkSendBox(done)                                         // 다른 스레드로 넘기는 상자(Swift 6 모드에서도 같은 꼴로 부릅니다)
-        guard let reports = endpoint, let url = URL(string: reports.absoluteString.replacingOccurrences(of: "/v1/ingest/reports", with: "/v1/ingest/files")) else { DispatchQueue.main.async { finish.value(nil) }; return }
+        guard let reports = endpoint, let url = URL(string: reports.absoluteString.replacingOccurrences(of: "/v1/ingest/reports", with: "/v1/ingest/files")) else { DispatchQueue.main.async { MainActor.assumeIsolated { finish.value(nil) } }; return }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue(mime, forHTTPHeaderField: "content-type")
@@ -134,7 +135,7 @@ public final class IssuecatReport: @unchecked Sendable {
         URLSession.shared.uploadTask(with: request, from: data) { body, response, _ in
             let ok = (response as? HTTPURLResponse)?.statusCode == 201
             let id = ok ? ((try? JSONSerialization.jsonObject(with: body ?? Data())) as? [String: Any])?["fileId"] as? String : nil
-            DispatchQueue.main.async { finish.value(id) }
+            DispatchQueue.main.async { MainActor.assumeIsolated { finish.value(id) } }
         }.resume()
     }
 

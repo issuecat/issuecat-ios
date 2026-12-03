@@ -23,7 +23,7 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
     private var endpoint: URL?
     private var app = ""
     private var userAgent = ""
-    private var visit: () -> (device: String, session: String) = { ("", "") }
+    private var visit: @Sendable () -> (device: String, session: String) = { ("", "") }
     private var timer: Timer?
     private var flushTimer: Timer?
     private var pending: [[String: Any]] = []
@@ -43,8 +43,10 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
     #endif
 
     /// 앱이 켜질 때 한 번(행동 보내기와 같은 이름표). visit에는 `{ IssuecatUsage.shared.ids }`를 줍니다.
+    /// visit은 녹화 줄(화면 스레드가 아님)에서 불립니다 — 그래서 @Sendable: Swift 6 모드 앱의 @MainActor 안에서 써도 화면 스레드 것으로 굳지 않습니다
+    /// (굳으면 다른 줄에서 부를 때 dispatch_assert_queue로 앱이 죽습니다). 화면 상태(뷰·@MainActor 값)는 여기서 읽지 않습니다.
     public func start(origin: String, installKey: String, app: String, userAgent: String,
-               visit: @escaping () -> (device: String, session: String)) {
+               visit: @escaping @Sendable () -> (device: String, session: String)) {
         endpoint = URL(string: "\(origin)/v1/ingest/t/\(installKey)/r")
         self.app = app
         self.userAgent = userAgent

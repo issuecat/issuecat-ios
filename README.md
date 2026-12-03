@@ -13,7 +13,7 @@ https://github.com/issuecat/issuecat-ios
 Package.swift를 쓰는 경우:
 
 ```swift
-.package(url: "https://github.com/issuecat/issuecat-ios", from: "1.3.0")
+.package(url: "https://github.com/issuecat/issuecat-ios", from: "1.3.1")
 ```
 
 타깃의 dependencies에는 `.product(name: "Issuecat", package: "issuecat-ios")`를 넣습니다.
@@ -43,7 +43,7 @@ Issuecat.configure(installKey: "INSTALL_KEY", shakeOffHint: "설정 › 고객�
 Issuecat.shakeToReport = false   // 앱 설정 화면의 스위치에서
 ```
 
-시스템 흔들기에 더해 기기에서는 가속도도 0.25초 넘게 계속 흔들었는지 봅니다(살짝 움직인 것은 안 뜸, 권한 없음). 가속도계가 없는 시뮬레이터는 Device › Shake만으로 뜹니다. 앱 전체에서 끄려면 `Issuecat.configure(installKey: "INSTALL_KEY", shake: false)`입니다.
+기기에서는 가속도로 0.25초 넘게 계속 흔들었는지 봅니다(살짝 움직인 것은 안 뜸, 권한 없음). 시스템 흔들기에 기대지 않아 손쉬운 사용의 「흔들어서 실행 취소」를 끈 기기·글을 쓰는 중(키보드)에도 뜹니다 — 글을 쓰다 흔들어 iOS 「실행 취소」 창이 뜨면 그 창을 두고 시트는 안 띄웁니다. 가속도계가 없는 시뮬레이터는 Device › Shake만으로 뜹니다. 앱 전체에서 끄려면 `Issuecat.configure(installKey: "INSTALL_KEY", shake: false)`입니다.
 
 설치키는 Issuecat 운영 화면의 설정에서 확인합니다. 자세한 설치 순서(로그인한 사람 잇기·답 푸시·시험 문의 확인)는 https://issuecat.com/install/mobile/ios 에 있습니다.
 

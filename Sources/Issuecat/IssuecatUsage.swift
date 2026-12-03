@@ -132,10 +132,11 @@ public final class IssuecatUsage: @unchecked Sendable {
 
     /// 이 기기·이 방문의 번호입니다. 신고 보내기(IssuecatReport.swift)에 `visit: { IssuecatUsage.shared.ids }`로 주면
     /// 운영자가 신고에서 이 방문의 신고 전 행동으로 바로 갑니다.
-    public var ids: (device: String, session: String) { (deviceId, sessionId) }
+    public var ids: (device: String, session: String) { queue.sync { (deviceId, sessionId) } }   // queue에서 읽는다 — 녹화·신고 줄이 아무 때나 불러도 reset과 겹치지 않게
 
     /// 쌓인 행동을 보냅니다. done에는 응답 코드가 옵니다(0은 인터넷 없음, nil은 보낼 것 없음).
-    public func flush(done: ((Int?) -> Void)? = nil) {
+    /// done은 보내기 줄(화면 스레드가 아님)에서 불립니다 — 그래서 @Sendable. 화면을 바꾸려면 그 안에서 DispatchQueue.main.async로 넘깁니다.
+    public func flush(done: (@Sendable (Int?) -> Void)? = nil) {
         let finish = MkSendBox(done)
         queue.async {
             guard !self.stopped, let endpoint = self.endpoint, !self.pending.isEmpty else { finish.value?(nil); return }

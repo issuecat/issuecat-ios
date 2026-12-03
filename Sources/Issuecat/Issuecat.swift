@@ -5,8 +5,11 @@
 //
 // 흔들어 신고(기본 켬): 휴대폰을 흔들면 화면 아래에 작은 시트가 먼저 뜹니다(스레드 Threads 앱 방식) — 제목·짧은 설명·「문제 신고하기」 단추·「흔들어서 문제 신고」 스위치.
 //   단추를 눌러야 신고 창(open(kind: "report"))이 흔든 순간의 화면 그림을 싣고 열립니다. 스위치를 끄면 이 기기에 저장해 앱을 다시 켜도 흔들어도 안 뜹니다(Issuecat.shakeToReport).
-//   iOS 시스템 흔들기(motionShake)에 더해, 기기에서는 가속도도 0.25초 넘게 계속 흔들었는지 봅니다(안드로이드·Sentry와 같은 Square Seismic 기준 — 살짝 움직인 것은 안 뜸, 권한 없음).
+//   기기에서는 가속도로 0.25초 넘게 계속 흔들었는지 봅니다(안드로이드·Sentry 안드로이드와 같은 Square Seismic 기준 — 살짝 움직인 것은 안 뜸, 권한 없음).
+//   iOS 시스템 흔들기(motionShake)에 기대지 않아, 손쉬운 사용의 「흔들어서 실행 취소」를 끈 기기·글을 쓰는 중(키보드)에도 뜹니다 —
+//   글을 쓰다 흔들어 iOS 「실행 취소」 창이 뜨면 그 창을 두고 시트는 안 띄웁니다(두 창이 겹치지 않게).
 //   가속도계가 없는 시뮬레이터는 시스템 흔들기만이라 Device › Shake에서도 뜹니다. 앱 전체에서 끄려면 configure(…, shake: false).
+// 앱이 넘기는 닫힘: onUnread·onPushReady는 화면 스레드에서 부릅니다(@MainActor) — 그 안에서 뷰를 바로 바꿔도 됩니다.
 //
 // 화면(첫 화면·문의하기·문제 신고하기, 서비스 이름·색, 지난 문의, 답장)은 Issuecat이 웹에서 그대로 줍니다 — 운영 화면에서 바꾸면 앱을 다시 내지 않아도 바뀝니다.
 // 이 파일은 그 화면을 화면 전체 웹뷰로 띄우고, 앱 화면 그림·대화 열쇠·안 읽은 답 수·푸시 토큰·망이 끊겨 못 보낸 문의만 주고받습니다.
@@ -28,7 +31,7 @@ import UIKit
 import WebKit
 
 public enum Issuecat {
-    public static let version = "1.3.0"
+    public static let version = "1.3.1"
 
     // MARK: 공개 API
 
@@ -140,10 +143,10 @@ public enum Issuecat {
     }
 
     /// 안 읽은 답 수. 창이 열려 있으면 바뀔 때마다, 닫혀 있으면 앱이 앞에 있는 동안 서버에 물어 부릅니다(15초에서 2분까지 점점 느리게, 앞으로 올 때 바로 — 지금 값도 한 번).
-    public static func onUnread(_ callback: @escaping (Int) -> Void) {
-        let cb = SendBox(callback)
+    /// 늘 화면 스레드(MainActor)에서 부릅니다 — 그 안에서 배지 같은 뷰를 바로 바꿔도 됩니다(Swift 6 모드에서도 컴파일러가 그렇게 압니다).
+    public static func onUnread(_ callback: @escaping @MainActor (Int) -> Void) {
         onMain {
-            state.unreadCallback = cb.value
+            state.unreadCallback = callback
             state.refreshUnread()
         }
     }
@@ -159,9 +162,9 @@ public enum Issuecat {
     }
 
     /// (선택) 토큰을 대화에 걸 때마다 서버 답: true = 푸시 준비됨, false = 운영자가 그 종류(apns·fcm)의 푸시 열쇠를 아직 안 올림.
-    public static func onPushReady(_ callback: @escaping (Bool) -> Void) {
-        let cb = SendBox(callback)
-        onMain { state.pushReadyCallback = cb.value }
+    /// 늘 화면 스레드(MainActor)에서 부릅니다.
+    public static func onPushReady(_ callback: @escaping @MainActor (Bool) -> Void) {
+        onMain { state.pushReadyCallback = callback }
     }
 
     /// APNs 기기 토큰(Data)을 registerPush에 줄 16진수 글로.
@@ -235,8 +238,8 @@ public enum Issuecat {
         var app: String?
         var user: [String: String]?
         var extraContext: [String: String] = [:]
-        var unreadCallback: ((Int) -> Void)?
-        var pushReadyCallback: ((Bool) -> Void)?
+        var unreadCallback: (@MainActor (Int) -> Void)?
+        var pushReadyCallback: (@MainActor (Bool) -> Void)?
         private var warnedNotReady = false
         var pushToken: (token: String, provider: String)?
         var capture = true
@@ -247,7 +250,7 @@ public enum Issuecat {
         var shake = true
         var shakeOffHint: String?
         var lastShake = Date.distantPast
-        /// 키보드가 떠 있나 — 글을 쓰는 중에 흔들면 iOS가 「실행 취소」 창을 띄우니 그때는 시트를 안 띄운다(두 창이 겹치지 않게)
+        /// 키보드가 떠 있나 — 글을 쓰는 중에 흔들면 iOS가 「실행 취소」 창을 띄울 수 있어, 그때는 잠깐 기다려 그 창이 떴는지 본다(두 창이 겹치지 않게)
         var keyboardUp = false
         weak var screen: ScreenController?
         weak var sheet: ShakeSheet?
@@ -880,14 +883,54 @@ public enum Issuecat {
 // 흔들면 바로 신고 창이 아니라 아래 시트(ShakeSheet)부터 — 스레드(Threads) 앱의 「Report a technical problem」 시트 방식.
 
 extension Issuecat {
-    @MainActor fileprivate static func shook() {
-        guard state.shake, shakeToReport, !state.installKey.isEmpty, state.screen == nil, state.sheet == nil, !state.keyboardUp, ShakeMeter.confirmed() else { return }
+    /// 흔들기 한 번. 기기에서는 가속도 판정(ShakeMeter)이 부르고, 가속도계가 없으면(시뮬레이터) 시스템 흔들기(motionShake)가 부른다.
+    /// 시스템 흔들기는 손쉬운 사용 「흔들어서 실행 취소」를 끄면 오지 않고 글을 쓰는 중에는 입력칸이 먼저 가져가서,
+    /// 가속도계가 있는 기기에서는 그것을 기다리지 않는다 — 안드로이드 판·Sentry 안드로이드(SentryShakeDetector)와 같은 길.
+    @MainActor fileprivate static func shook(fromSystem: Bool) {
+        if fromSystem, ShakeMeter.available { return }                      // 기기: 가속도 판정이 이미 맡는다(같은 흔들기를 두 번 세지 않게)
+        guard state.shake, shakeToReport, !state.installKey.isEmpty, state.screen == nil, state.sheet == nil else { return }
         let now = Date()
         guard now.timeIntervalSince(state.lastShake) >= 1 else { return }   // 1초에 한 번
         state.lastShake = now
         guard let top = State.topController() else { return }
         // 신고에 실을 그림은 흔든 순간의 앱 화면 — 시트가 덮기 전에 찍어 둔다
         let shot = state.capture ? State.snapshot(top.view.window) : nil
+        // 글을 쓰는 중이고 iOS가 「실행 취소」 창을 띄울 수 있으면(앱이 흔들어 고치기를 켜 두고, 손쉬운 사용에서 안 껐을 때) 그 창이 뜨는지 보고 띄운다.
+        // 그 창은 흔들기가 끝날 때 뜨고 가속도 판정은 흔드는 중에 나므로, 흔들림이 멎을 때까지 기다린 뒤에 본다.
+        guard state.keyboardUp, UIAccessibility.isShakeToUndoEnabled, UIApplication.shared.applicationSupportsShakeToEdit else {
+            if state.keyboardUp { State.topController()?.view.window?.endEditing(true) }   // 키보드를 내리고(쓰던 글은 그대로) 시트
+            return present(shot)
+        }
+        afterShakeSettles(waited: 0) {
+            guard state.shake, shakeToReport, state.screen == nil, state.sheet == nil,
+                  UIApplication.shared.applicationState == .active, !alertShowing() else { return }
+            State.topController()?.view.window?.endEditing(true)
+            present(shot)
+        }
+    }
+
+    /// 흔들림이 0.3초 멎은 뒤 0.4초 더 기다려(실행 취소 창이 뜰 틈) 부른다. 3초 넘게 흔들어도 그때 부른다.
+    @MainActor private static func afterShakeSettles(waited: Double, _ then: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            MainActor.assumeIsolated {
+                if ShakeMeter.quietFor() < 0.3, waited < 3 { return afterShakeSettles(waited: waited + 0.2, then) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { MainActor.assumeIsolated { then() } }
+            }
+        }
+    }
+
+    /// 앞에 있는 장면의 어느 창에든 경고 창(실행 취소 창 등)이 떠 있나
+    @MainActor private static func alertShowing() -> Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.filter { $0.activationState == .foregroundActive }
+        for w in scenes.flatMap({ $0.windows }) {
+            var vc = w.rootViewController
+            while let c = vc { if c is UIAlertController { return true }; vc = c.presentedViewController }
+        }
+        return false
+    }
+
+    @MainActor private static func present(_ shot: String?) {
+        guard let top = State.topController() else { return }
         let sheet = ShakeSheet(shot: shot)
         state.sheet = sheet
         top.present(sheet, animated: true)
@@ -1058,7 +1101,8 @@ extension Issuecat {
     }
 }
 
-/// 기기에서 흔들기를 한 번 더 본다 — 시스템 흔들기(motionShake)는 살짝 흔들어도 와서(12/03 사장님 신고 d129901f), 가속도가 정말 흔든 꼴인지 같이 본다.
+/// 기기에서 흔들기를 가속도로 판정한다 — 시스템 흔들기(motionShake)는 살짝 흔들어도 오고,
+/// 「흔들어서 실행 취소」를 끄거나 글을 쓰는 중이면 아예 안 와서, 가속도가 정말 흔든 꼴이면 그것만으로 시트를 띄운다.
 /// 판정은 Square Seismic ShakeDetector(Apache-2.0, square/seismic 1.0.3 library/src/main/java/com/squareup/seismic/ShakeDetector.java:21-226) 그대로 —
 /// sentry-java SentryShakeDetector(MIT)와 이 파일의 Kotlin 판도 같은 값: 0.25~0.5초 동안 표본의 3/4 이상이 13 m/s²(중력 포함, Seismic MEDIUM)를 넘어야.
 /// 고친 곳: CoreMotion 가속도(g 단위 → m/s²), 초당 50번, 앱이 앞에 있고 흔들어 신고가 켜졌을 때만. 가속도에는 권한이 필요 없다.
@@ -1068,7 +1112,9 @@ extension Issuecat {
         static let motion = CMMotionManager()
         private static var samples: [(t: TimeInterval, on: Bool)] = []
         private static var accelerating = 0
-        private static var lastHit: TimeInterval = -1000
+        /// 마지막으로 기준을 넘은 표본의 시각(가속도 시계, 부팅 뒤 초)
+        private static var lastLoud: TimeInterval = 0
+        private static var lastSample: TimeInterval = 0
         private static let threshold = 13.0, window = 0.5, minSamples = 4
 
         /// 지금 받아야 하나에 맞춰 켜고 끈다(configure·스위치·앞으로 올 때)
@@ -1093,21 +1139,24 @@ extension Issuecat {
 
         private static func add(_ t: TimeInterval, _ magnitude2: Double) {
             let on = magnitude2 > threshold * threshold
+            lastSample = t
+            if on { lastLoud = t }
             samples.append((t, on))
             if on { accelerating += 1 }
             // 0.5초보다 오래된 표본은 버리되 4개는 남긴다
             while samples.count > minSamples, t - samples[0].t > window { if samples.removeFirst().on { accelerating -= 1 } }
             let n = samples.count
             guard t - samples[0].t >= window / 2, accelerating >= (n >> 1) + (n >> 2) else { return }
-            lastHit = t
             samples.removeAll()
             accelerating = 0
+            Issuecat.shook(fromSystem: false)
         }
 
-        /// 시스템 흔들기가 왔을 때: 최근 1.5초 안에 정말 흔든 꼴이 있었나(가속도계가 없으면 늘 그렇다고 본다)
-        static func confirmed() -> Bool {
-            !motion.isAccelerometerAvailable || ProcessInfo.processInfo.systemUptime - lastHit < 1.5
-        }
+        /// 흔들림이 멎은 지 몇 초(가속도를 안 받고 있으면 아주 큰 값)
+        static func quietFor() -> TimeInterval { motion.isAccelerometerActive ? lastSample - lastLoud : .infinity }
+
+        /// 가속도계가 있나(시뮬레이터는 없음 — 그때는 시스템 흔들기로 뜬다)
+        static var available: Bool { motion.isAccelerometerAvailable }
     }
 }
 
@@ -1130,7 +1179,7 @@ extension Issuecat {
                 typealias MotionEnded = @convention(c) (AnyObject, Selector, UIEvent.EventSubtype, UIEvent?) -> Void
                 unsafeBitCast(original, to: MotionEnded.self)(window, selector, motion, event)
             }
-            if motion == .motionShake { MainActor.assumeIsolated { Issuecat.shook() } }
+            if motion == .motionShake { MainActor.assumeIsolated { Issuecat.shook(fromSystem: true) } }
         }
         original = method_setImplementation(own, imp_implementationWithBlock(block))
         installed = true
