@@ -12,6 +12,8 @@ public final class IssuecatUsage: @unchecked Sendable {
     /// 상담창 SDK(Issuecat.swift)가 로그인·로그아웃 때 보내는 알림 — 두 파일이 서로를 몰라도(하나만 넣어도) 컴파일됩니다.
     /// 앞 판 상담창 파일이 보내는 옛 이름(Old.userNotification)도 같이 듭니다 — 둘 다 와도 같은 사람은 한 번만 셉니다.
     public static let userNotification = Notification.Name("com.issuecat.user")
+    /// 상담창 SDK(Issuecat.swift)에 지금 화면 이름을 알리는 알림 — 신고의 「앱 화면」
+    public static let screenNotification = Notification.Name("com.issuecat.screen")
     private var test = false
     private var listening = false
 
@@ -81,8 +83,36 @@ public final class IssuecatUsage: @unchecked Sendable {
         savePending()
     }
 
+    /// 화면이 바뀔 때. 상담창(Issuecat.swift)도 넣었다면 이 이름이 신고의 「앱 화면」으로도 붙습니다(Issuecat.setScreen을 따로 안 불러도 됩니다).
     public func screen(_ path: String, title: String? = nil) {
         track("$pageview", path: path, props: title.map { ["title": $0] })
+        NotificationCenter.default.post(name: IssuecatUsage.screenNotification, object: nil, userInfo: ["name": path])
+    }
+
+    /// 오래 걸리는 작업(영상 만들기·파일 내보내기 등)의 시작·단계·실패·끝남을 남깁니다($op). 같은 단계 실패와, 정한 시간(기본 30분, timeoutMs) 동안
+    /// 신호가 없는 「끝나지 않은 작업」이 숨은 문제에 들어갑니다(서버 요청이 모두 200이어도). 단계를 알리는 동안은 오래 걸려도 정상입니다.
+    /// 같은 이름의 작업을 나란히 돌리면 key로 가릅니다(같은 기기·이름·key는 방문을 넘어 한 작업으로 이어 봅니다).
+    public func startOperation(_ name: String, key: String? = nil, timeoutMs: Int? = nil, path: String = "") {
+        operation("start", name, key: key, timeoutMs: timeoutMs, path: path)
+    }
+    public func operationStep(_ name: String, step: String, key: String? = nil, path: String = "") {
+        operation("step", name, key: key, step: step, path: path)
+    }
+    /// step을 안 주면 마지막으로 알린 단계에서 실패한 것으로 셉니다. reason은 "error"·"abandoned"·"other"
+    public func failOperation(_ name: String, step: String? = nil, message: String? = nil, reason: String? = nil, key: String? = nil, path: String = "") {
+        operation("fail", name, key: key, step: step, message: message, reason: reason, path: path)
+    }
+    public func succeedOperation(_ name: String, key: String? = nil, path: String = "") {
+        operation("ok", name, key: key, path: path)
+    }
+    private func operation(_ phase: String, _ name: String, key: String? = nil, step: String? = nil, message: String? = nil, reason: String? = nil, timeoutMs: Int? = nil, path: String) {
+        var p: [String: Any] = ["op": String(name.prefix(80)), "phase": phase]
+        if let key, !key.isEmpty { p["key"] = String(key.prefix(128)) }
+        if let step, !step.isEmpty { p["step"] = String(step.prefix(80)) }
+        if let message, !message.isEmpty { p["message"] = String(message.prefix(300)) }
+        if let reason, !reason.isEmpty { p["reason"] = reason }
+        if let timeoutMs, timeoutMs > 0 { p["timeout_ms"] = timeoutMs }
+        track("$op", path: path, props: p)
     }
 
     /// 로그인한 사람을 알립니다. 이 뒤에 쌓는 줄의 u에 실립니다.

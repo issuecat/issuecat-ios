@@ -27,11 +27,12 @@ import CryptoKit
 import Foundation
 import PhotosUI
 import Security
+import SwiftUI
 import UIKit
 import WebKit
 
 public enum Issuecat {
-    public static let version = "1.3.1"
+    public static let version = "1.4.0"
 
     // MARK: 공개 API
 
@@ -118,7 +119,21 @@ public enum Issuecat {
         }
     }
 
-    /// 신고에 같이 실을 앱 정보(선택) — 앱 판·OS·기기는 SDK가 넣습니다. 글자만, 웹 위젯 context와 같은 한도.
+    /// 지금 보이는 앱 화면 이름(선택, 예 "/settings"·"결제") — 신고에 「앱 화면」으로 붙습니다(Sentry setCurrentScreen과 같은 자리).
+    /// 안 불러도 됩니다: 신고 창을 열 때 보이던 화면(UIViewController, SwiftUI는 그 화면 타입 이름)을 SDK가 저절로 붙입니다.
+    /// 이용 기록(IssuecatUsage.swift)의 screen(_:)을 부르는 앱은 그 이름이 저절로 여기로 옵니다. nil이면 다시 저절로 잡습니다.
+    public static func setScreen(_ name: String?) {
+        let n = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        onMain { state.givenScreen = (n?.isEmpty ?? true) ? nil : String(n!.prefix(200)) }
+    }
+
+    /// 지금 이름이 name일 때만 지운다(.issuecatScreen이 화면을 떠날 때)
+    static func clearScreen(ifStill name: String) {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        onMain { if state.givenScreen == String(n.prefix(200)) { state.givenScreen = nil } }
+    }
+
+    /// 신고에 같이 실을 앱 정보(선택) — 앱 판·OS·기기·언어·앱 화면은 SDK가 넣습니다. 글자만, 웹 위젯 context와 같은 한도.
     public static func setContext(_ context: [String: String]) {
         onMain {
             state.extraContext = context
@@ -188,6 +203,8 @@ public enum Issuecat {
     /// 이용 기록(IssuecatUsage.swift)과 로그인을 잇는 알림 이름 — 두 파일이 서로를 몰라도(하나만 넣어도) 컴파일됩니다.
     /// 로그인: userInfo = ["id", "name"?, "email"?], 로그아웃: userInfo 없음. 지금 로그인 상태는 UserDefaults의 Old.userKey 자리(이 실행에서 쓴 것만 — "pid"로 가름).
     fileprivate static let userNotification = Notification.Name("com.issuecat.user")
+    /// 이용 기록(IssuecatUsage.swift)의 screen(_:)이 보내는 화면 이름 알림 — userInfo ["name": 화면 이름]
+    fileprivate static let screenNotification = Notification.Name("com.issuecat.screen")
     /// 문의 화면과 주고받는 다리 이름과 메시지 표시 칸
     fileprivate static let bridgeName = "IssuecatBridge"
     fileprivate static let messageMark = "issuecat"
@@ -238,6 +255,8 @@ public enum Issuecat {
         var app: String?
         var user: [String: String]?
         var extraContext: [String: String] = [:]
+        /// 앱이 알린 화면 이름(setScreen·이용 기록의 screen) — 있으면 이것, 없으면 보이는 화면에서 저절로
+        var givenScreen: String?
         var unreadCallback: (@MainActor (Int) -> Void)?
         var pushReadyCallback: (@MainActor (Bool) -> Void)?
         private var warnedNotReady = false
@@ -332,6 +351,11 @@ public enum Issuecat {
         func startForegroundWatch() {
             guard !watching else { return }
             watching = true
+            // 이용 기록(IssuecatUsage.swift)의 screen(_:)이 알리는 화면 이름 — 두 파일이 서로를 몰라도(하나만 넣어도) 컴파일됩니다
+            NotificationCenter.default.addObserver(forName: Issuecat.screenNotification, object: nil, queue: .main) { note in
+                let name = note.userInfo?["name"] as? String
+                MainActor.assumeIsolated { Issuecat.state.givenScreen = (name?.isEmpty ?? true) ? nil : String(name!.prefix(200)) }
+            }
             NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated {
                     Issuecat.state.refreshUnread()
@@ -393,6 +417,10 @@ public enum Issuecat {
             uname(&sys)
             let machine = withUnsafeBytes(of: &sys.machine) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
             c["device"] = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? machine
+            // 앱의 말(Sentry device.locale과 같은 값) — 상담창(WebView)의 말·사용자 에이전트가 아니라 앱 쪽 값을 운영 화면이 먼저 보인다
+            c["locale"] = (Locale.current.identifier.split(separator: "@").first.map(String.init) ?? "").replacingOccurrences(of: "_", with: "-")   // ko-KR(BCP 47 — 안드로이드·RN과 같은 꼴)
+            // 신고 직전 앱 화면: 앱이 알린 이름, 없으면 보이는 화면의 이름(Sentry app.view_names·Instabug Current View와 같은 순서)
+            if let s = givenScreen ?? Self.contentController().flatMap({ Self.screenLabel($0) ?? Self.screenTitle($0) }) { c["screen"] = s }
             extraContext.forEach { c[$0.key] = $0.value }
             return c
         }
@@ -615,6 +643,47 @@ public enum Issuecat {
             var top = (windows.first(where: { $0.isKeyWindow }) ?? windows.first)?.rootViewController
             while let p = top?.presentedViewController { top = p }
             return top
+        }
+
+        /// 사람이 보고 있는 앱 화면(Sentry relevantViewControllers 순정): 띄운 창(경고 창·우리 문의 창·흔들기 시트 빼고) → 내비게이션·탭·나눔·쪽 넘김 화면의 보이는 칸
+        static func contentController() -> UIViewController? {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let windows = (scenes.filter { $0.activationState == .foregroundActive } + scenes.filter { $0.activationState != .foregroundActive }).flatMap { $0.windows }
+            var vc = (windows.first(where: { $0.isKeyWindow }) ?? windows.first)?.rootViewController
+            while let c = vc {
+                if let p = c.presentedViewController, !(p is UIAlertController), !(p is ScreenController), !(p is ShakeSheet), !p.isBeingDismissed { vc = p; continue }
+                if let n = c as? UINavigationController, let t = n.topViewController { vc = t; continue }
+                if let t = c as? UITabBarController, let s = t.selectedViewController { vc = s; continue }
+                if let s = c as? UISplitViewController, let l = s.viewControllers.last { vc = l; continue }
+                if let g = c as? UIPageViewController, let f = g.viewControllers?.first { vc = f; continue }
+                // SwiftUI NavigationStack·TabView는 맨 바깥 화면(UIHostingController) 안의 자식 내비게이션·탭 화면이다 — 그 안으로(Sentry relevantChild)
+                if let inner = c.children.first(where: { $0 is UINavigationController || $0 is UITabBarController }) { vc = inner; continue }
+                return c
+            }
+            return nil
+        }
+
+        /// 화면 타입 이름. 모듈까지 쓴 이름(String(reflecting:) — 「SwiftUI.UIHostingController<SwiftUI.ModifiedContent<MyApp.SettingsView, …>>」)에서
+        /// 시스템 모듈(SwiftUI·UIKit 등)과 「_」로 시작하는 타입을 걷고 처음 나오는 앱 타입(SettingsView). UIKit 화면은 그 클래스 이름.
+        /// 앱 타입이 없으면(UIHostingController<AnyView> 등) 이름을 붙이지 않는다 — 뜻 없는 이름보다 빈칸이 낫다.
+        static func screenLabel(_ vc: UIViewController) -> String? {
+            // private 타입의 「(unknown context at $1a2b).」는 걷는다 — 「MyApp.(unknown context at $1a2b).Foo」 → 「MyApp.Foo」
+            let raw = String(reflecting: type(of: vc)).replacingOccurrences(of: #"\(unknown context at \$[0-9a-fA-F]+\)\."#, with: "", options: .regularExpression)
+            let system: Set<String> = ["Swift", "SwiftUI", "SwiftUICore", "UIKit", "UIKitCore", "Foundation", "Combine", "Observation", "_Concurrency"]
+            for token in raw.split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "_" || $0 == ".") }) {
+                let parts = token.split(separator: ".").map(String.init)
+                guard let name = parts.last, !name.isEmpty, !name.hasPrefix("_") else { continue }
+                if parts.count > 1, system.contains(parts[0]) || parts[0].hasPrefix("_") { continue }
+                if parts.count == 1, name.hasPrefix("UI") || name.hasPrefix("NS") { continue }   // 모듈 없이 온 시스템 클래스(Objective-C)
+                return name
+            }
+            return nil
+        }
+
+        /// 타입 이름이 없는 화면(SwiftUI 안쪽 화면)은 화면 제목 — SwiftUI .navigationTitle("설정")이 여기로 온다
+        static func screenTitle(_ vc: UIViewController) -> String? {
+            let t = (vc.navigationItem.title ?? vc.title)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (t?.isEmpty ?? true) ? nil : String(t!.prefix(200))
         }
 
         /// 지금 앱 화면 → JPEG base64(긴 변 1600px 안, 품질 0.7)
@@ -1190,6 +1259,17 @@ extension Issuecat {
 
 /// 앞 판 서버가 보낸 답 푸시의 표시 칸 이름 — 그 칸으로 온 푸시도 받는다
 fileprivate let oldPushMark = "munjaekok"
+
+/// SwiftUI 화면에 한 줄로 「앱 화면」 이름을 답니다 — 이 화면이 보일 때 Issuecat.setScreen(name)(Datadog .trackRUMView(name:)과 같은 꼴).
+///   SettingsView().issuecatScreen("/settings")
+/// SwiftUI 화면은 타입 이름이 밖에서 안 보여 SDK가 저절로 잡는 것은 화면 제목(.navigationTitle)까지입니다.
+public extension View {
+    func issuecatScreen(_ name: String) -> some View {
+        onAppear { Issuecat.setScreen(name) }
+            // 이 화면을 떠나 이름 없는 화면으로 돌아가면 다시 저절로 잡는다(다음 화면이 이미 제 이름을 달았으면 그대로)
+            .onDisappear { Issuecat.clearScreen(ifStill: name) }
+    }
+}
 
 /// 옛 이름(Cuelen) — 이미 붙은 앱의 Cuelen.… 코드가 그대로 돈다
 public typealias Cuelen = Issuecat
