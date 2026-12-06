@@ -32,7 +32,7 @@ import UIKit
 import WebKit
 
 public enum Issuecat {
-    public static let version = "1.5.1"
+    public static let version = "1.5.2"
 
     // MARK: 공개 API
 
@@ -716,7 +716,16 @@ public enum Issuecat {
         init(url: URL, shot: String?, origin: URL) {
             self.url = url; self.shot = shot; self.origin = origin
             super.init(nibName: nil, bundle: nil)
-            modalPresentationStyle = .fullScreen
+            // 아래에서 반쯤 올라오는 시트 — 손잡이를 위로 끌면 화면 전체(medium → large), 아래로 끌면 닫힌다(viewDidDisappear가 정리)
+            modalPresentationStyle = .pageSheet
+            if let sheet = sheetPresentationController {
+                sheet.detents = [.medium(), .large()]
+                sheet.selectedDetentIdentifier = .medium
+                sheet.prefersGrabberVisible = true
+                // 크기는 손잡이로 — 대화 목록은 웹 안쪽 칸이 스크롤해서, 시트가 웹뷰의 세로 끌기를 가져가면 목록 대신 시트가 움직인다
+                sheet.prefersScrollingExpandsWhenScrolledToEdge = false
+                sheet.prefersEdgeAttachedInCompactHeight = true
+            }
         }
         required init?(coder: NSCoder) { nil }
 
@@ -757,6 +766,13 @@ public enum Issuecat {
         override func viewDidLoad() {
             super.viewDidLoad()
             web.load(URLRequest(url: url))
+            // 글을 쓰려고 키보드가 뜨면 화면 전체로(반 높이에서는 입력칸이 키보드에 묻힌다)
+            // 셀렉터 관찰자는 이 화면 객체가 메모리에서 없어질 때 저절로 떨어진다(iOS 9+) — 따로 뗄 것 없음
+            NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillShow), name: UIResponder.keyboardWillShowNotification, object: nil)
+        }
+        @objc private func keyboardWillShow() {
+            guard let sheet = sheetPresentationController, sheet.selectedDetentIdentifier != .large else { return }
+            sheet.animateChanges { sheet.selectedDetentIdentifier = .large }
         }
 
         override func viewDidDisappear(_ animated: Bool) {
@@ -1215,7 +1231,7 @@ extension Issuecat {
             // 0.5초보다 오래된 표본은 버리되 4개는 남긴다
             while samples.count > minSamples, t - samples[0].t > window { if samples.removeFirst().on { accelerating -= 1 } }
             let n = samples.count
-            guard t - samples[0].t >= window / 2, accelerating >= (n >> 1) + (n >> 2) else { return }
+            guard n >= minSamples, t - samples[0].t >= window / 2, accelerating >= (n >> 1) + (n >> 2) else { return }
             samples.removeAll()
             accelerating = 0
             Issuecat.shook(fromSystem: false)

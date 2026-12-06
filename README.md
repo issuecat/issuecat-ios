@@ -13,7 +13,7 @@ https://github.com/issuecat/issuecat-ios
 Package.swift를 쓰는 경우:
 
 ```swift
-.package(url: "https://github.com/issuecat/issuecat-ios", from: "1.5.1")
+.package(url: "https://github.com/issuecat/issuecat-ios", from: "1.5.2")
 ```
 
 타깃의 dependencies에는 `.product(name: "Issuecat", package: "issuecat-ios")`를 넣습니다.
