@@ -22,7 +22,7 @@ import SwiftUI
 public final class IssuecatReplay: NSObject, @unchecked Sendable {
     public static let shared = IssuecatReplay()
     /// 이 파일의 판 — 설정을 받을 때 서버에 알립니다(패키지는 패키지 판으로 찍습니다)
-    public static let sdkVersion = "1.5.1"
+    public static let sdkVersion = "1.5.2"
 
     /// 찍는 간격(초). 화면이 안 바뀌면 그 장은 안 보냅니다.
     public var interval: TimeInterval = 1
