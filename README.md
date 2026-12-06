@@ -13,7 +13,7 @@ https://github.com/issuecat/issuecat-ios
 Package.swift를 쓰는 경우:
 
 ```swift
-.package(url: "https://github.com/issuecat/issuecat-ios", from: "1.4.0")
+.package(url: "https://github.com/issuecat/issuecat-ios", from: "1.5.0")
 ```
 
 타깃의 dependencies에는 `.product(name: "Issuecat", package: "issuecat-ios")`를 넣습니다.
@@ -47,13 +47,29 @@ Issuecat.shakeToReport = false   // 앱 설정 화면의 스위치에서
 
 설치키는 Issuecat 운영 화면의 설정에서 확인합니다. 자세한 설치 순서(로그인한 사람 잇기·답 푸시·시험 문의 확인)는 https://issuecat.com/install/mobile/ios 에 있습니다.
 
+## 이용 기록과 화면 녹화
+
+`IssuecatUsage`를 켜면 화면 녹화도 같은 방문으로 같이 켜집니다. 녹화를 할지·얼마나(모든 방문·일부만·오류가 난 방문만·끄기)·무엇을 가릴지는 Issuecat 운영 화면 설정(기록 수집 › 녹화 양·화면 가림)을 앱이 켤 때 받아 따릅니다 — 바꿀 때 앱 새 판이 필요 없습니다.
+
+```swift
+import Issuecat
+
+IssuecatUsage.shared.configure(origin: "https://issuecat.com", installKey: "INSTALL_KEY", app: "my-app-ios", userAgent: "MyApp-iOS/1.0")
+IssuecatUsage.shared.screen("/home")   // 화면이 바뀔 때 — 「이 화면은 녹화하지 않기」도 이 이름으로 맞춥니다
+```
+
+- 비밀번호 칸과, 자동 채움 종류(`textContentType`)를 비밀번호·카드번호·일회용 코드로 단 칸은 늘 검게 칠합니다. 그 밖에 가릴 뷰는 `IssuecatReplay.shared.hide(view)`, SwiftUI는 `.issuecatHide()`, 또는 뷰에 `accessibilityIdentifier`를 달고 운영 화면 「가릴 곳 더하기」에 `#`을 붙여 적습니다(예: `#api-key`).
+- 「엄격」이면 글자 칸(UILabel·UITextView·UITextField·SwiftUI Text)을 모두 칠합니다.
+- 앱 안 웹 화면(WKWebView, iOS의 SFSafariViewController)은 늘 통째로 칠합니다. 보여도 되면 `IssuecatReplay.shared.maskWebViews = false` 또는 `IssuecatReplay.shared.show(webView)`.
+- 녹화만 멈추려면 `IssuecatReplay.shared.stop()`.
+
 ## 들어 있는 것
 
 | 파일 | 하는 일 |
 | --- | --- |
 | `Issuecat` | 문의 창 열기 (`Issuecat.open()`) |
 | `IssuecatUsage` | 앱 이용 기록 보내기 |
-| `IssuecatReplay` | (선택) 앱 화면 녹화 |
+| `IssuecatReplay` | 앱 화면 녹화(운영 화면 설정을 따름) |
 | `IssuecatReport` | 앱이 문제 신고 창을 직접 그릴 때 신고 보내기 |
 | `IssuecatInbox` | 앱이 직접 그릴 때 운영자 답 읽기·답장 |
 | `IssuecatPush` | 답 푸시용 기기 토큰 등록 |
