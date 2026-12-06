@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Issuecat 이용 기록 보내기 — Foundation만 써서 iOS·macOS 둘 다 됩니다. 파일 하나를 앱에 넣습니다.
 /// 받는 곳: https://issuecat.com/sdk/IssuecatUsage.swift · 안내: https://issuecat.com/install/mobile/ios.md
@@ -14,6 +15,8 @@ public final class IssuecatUsage: @unchecked Sendable {
     public static let userNotification = Notification.Name("com.issuecat.user")
     /// 상담창 SDK(Issuecat.swift)에 지금 화면 이름을 알리는 알림 — 신고의 「앱 화면」
     public static let screenNotification = Notification.Name("com.issuecat.screen")
+    /// 화면 녹화(IssuecatReplay.swift)에 「문제가 났다」를 알리는 알림 — 녹화 양이 「오류가 난 방문만」이면 이때 앞 30초부터 보냅니다
+    public static let troubleNotification = Notification.Name("com.issuecat.trouble")
     private var test = false
     private var listening = false
 
@@ -26,13 +29,42 @@ public final class IssuecatUsage: @unchecked Sendable {
     private var pending: [[String: Any]] = IssuecatUsage.loadPending()   // 못 보낸 줄은 기기에 남아 앱을 다시 켜도 보냅니다
     private static let pendingKey = Old.pendingKey
     private var sessionId = UUID().uuidString          // 앱을 켤 때마다 새 방문
-    private lazy var deviceId: String = {              // 기기 번호: 처음 한 번 만들어 저장
-        let key = Old.deviceKey
-        if let saved = UserDefaults.standard.string(forKey: key) { return saved }
-        let made = UUID().uuidString
-        UserDefaults.standard.set(made, forKey: key)
+    /// 기기 번호: 처음 한 번 만들어 키체인(이 기기에만, iCloud 동기화 안 함)에 둡니다 — 앱을 지웠다 다시 깔아도, TestFlight 판과 App Store 판을 바꿔도 같은 기기입니다.
+    /// 앞 판이 UserDefaults에 둔 번호가 있으면 그 번호를 키체인으로 옮겨 씁니다(같은 사람이 새 사람으로 안 셉니다). 키체인을 못 쓰면 UserDefaults만 씁니다.
+    private lazy var deviceId: String = {
+        if let saved = DeviceKeychain.read() { UserDefaults.standard.set(saved, forKey: Old.deviceKey); return saved }
+        let made = UserDefaults.standard.string(forKey: Old.deviceKey) ?? UUID().uuidString
+        UserDefaults.standard.set(made, forKey: Old.deviceKey)
+        DeviceKeychain.write(made)
         return made
     }()
+
+    /// 이 앱이 시험판으로 도나 — 묶음의 pre로 보내면 Issuecat이 이 기기를 손님 숫자에서 뺍니다(「우리 팀 포함」으로 다시 봅니다). 정식판(App Store)은 nil.
+    ///   "testflight": TestFlight·애플 심사(영수증 sandboxReceipt — TelemetryDeck·PostHog·RevenueCat과 같은 판별) · "dev": Xcode·애드혹 서명(개발 프로필, Sentry와 같은 판별)
+    ///   · "simulator". 사내 배포(엔터프라이즈)·Developer ID 앱은 손님이 쓰는 판이라 nil입니다. 문의·신고는 이 값과 상관없이 신고함에 그대로 갑니다.
+    ///   맥 전용 앱의 TestFlight 판은 영수증 이름이 같아(receipt) 여기서 못 가립니다 — 애플 심사 기기는 서버가 애플 망으로 가립니다.
+    public static let buildKind: String? = {
+        #if targetEnvironment(simulator)
+        return "simulator"
+        #else
+        if let kind = provisionKind() { return kind }
+        if (Bundle.main as ReceiptURLReading).appStoreReceiptURL?.lastPathComponent == "sandboxReceipt" { return "testflight" }
+        return nil
+        #endif
+    }()
+
+    /// 앱에 든 개발 프로필(embedded.mobileprovision · 맥은 embedded.provisionprofile)로 가른다: App Store·TestFlight 판에는 없다.
+    /// 모든 기기에 까는 사내 배포 프로필(ProvisionsAllDevices)은 손님 판이라 nil, 그 밖(개발·애드혹)은 "dev".
+    private static func provisionKind() -> String? {
+        let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+            ?? Bundle.main.bundleURL.appendingPathComponent("Contents/embedded.provisionprofile")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        // 서명 봉투 안의 plist 글만 꺼내 읽는다
+        if let start = data.range(of: Data("<?xml".utf8)), let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+           let plist = try? PropertyListSerialization.propertyList(from: data.subdata(in: start.lowerBound..<end.upperBound), format: nil) as? [String: Any],
+           plist["ProvisionsAllDevices"] as? Bool == true { return nil }
+        return "dev"
+    }
 
     /// 앱이 켜질 때 한 번. userAgent는 앱 이름이 든 값(okhttp·curl 같은 기본 이름표는 로봇으로 셉니다).
     /// test: true면 이 기기의 행동·녹화가 설치 확인 시험 기록으로 갑니다 — 고객 숫자에 안 섞이고 check의 test로 셉니다. 개발 판에서만 켭니다(예: #if DEBUG).
@@ -45,6 +77,7 @@ public final class IssuecatUsage: @unchecked Sendable {
             self.test = test
             guard !self.listening else { return }
             self.listening = true
+            IssuecatUsage.startReplay(origin: origin, installKey: installKey, app: app, userAgent: userAgent)
             // 상담창 SDK가 이 실행에서 먼저 로그인을 알렸으면 지금 그 사람을 집습니다(지난 실행에 적힌 것은 안 집습니다 — pid로 가름)
             if let u = UserDefaults.standard.dictionary(forKey: Old.userKey),
                (u["pid"] as? Int) == Int(ProcessInfo.processInfo.processIdentifier), let id = u["id"] as? String {
@@ -58,6 +91,32 @@ public final class IssuecatUsage: @unchecked Sendable {
                     }
                 }
             }
+        }
+    }
+
+    /// 화면 녹화 파일(IssuecatReplay.swift)이 같은 앱에 있으면 같은 방문 번호로 녹화를 켭니다 — 녹화를 할지·얼마나·무엇을 가릴지는 녹화 파일이
+    /// 운영 화면 설정(기록 수집 › 녹화 양·화면 가림)을 받아 따릅니다. 녹화 파일이 없으면 아무 일도 없습니다(두 파일이 서로를 몰라도 컴파일됩니다).
+    private static func startReplay(origin: String, installKey: String, app: String, userAgent: String) {
+        guard let cls = NSClassFromString("IssuecatReplay") as AnyObject?,
+              cls.responds(to: NSSelectorFromString("issuecatAutoStart:")) else { return }
+        let visit: @convention(block) () -> NSArray = { let i = IssuecatUsage.shared.ids; return [i.device, i.session] as NSArray }
+        let info: NSDictionary = ["origin": origin, "installKey": installKey, "app": app, "userAgent": userAgent, "visit": unsafeBitCast(visit, to: AnyObject.self),
+                                  "screen": lastScreen.value]   // configure 바로 뒤에 부른 첫 screen — 녹화가 「녹화하지 않기」 화면을 첫 장부터 압니다
+        _ = cls.perform(NSSelectorFromString("issuecatAutoStart:"), with: info)
+    }
+
+    /// 문제가 났다고 녹화에 알립니다(녹화 양 「오류가 난 방문만」에서 이 방문을 앞 30초부터 보냅니다). $error·실패한 $api(5xx·인터넷 없음)·실패한 작업은 저절로 알립니다.
+    public func trouble() { NotificationCenter.default.post(name: IssuecatUsage.troubleNotification, object: nil) }
+
+    private static func isTrouble(_ name: String, _ props: [String: Any]?) -> Bool {
+        switch name {
+        case "$error": return true
+        case "$op": return props?["phase"] as? String == "fail"
+        case "$api":
+            if props?["error"] != nil { return true }
+            guard let status = (props?["status"] as? NSNumber)?.intValue else { return props?["ok"] as? Bool == false }
+            return status == 0 || status >= 500
+        default: return false
         }
     }
 
@@ -81,10 +140,12 @@ public final class IssuecatUsage: @unchecked Sendable {
         if let props, JSONSerialization.isValidJSONObject(props) { event["x"] = props }
         pending.append(event)
         savePending()
+        if IssuecatUsage.isTrouble(name, props) { NotificationCenter.default.post(name: IssuecatUsage.troubleNotification, object: nil) }
     }
 
     /// 화면이 바뀔 때. 상담창(Issuecat.swift)도 넣었다면 이 이름이 신고의 「앱 화면」으로도 붙습니다(Issuecat.setScreen을 따로 안 불러도 됩니다).
     public func screen(_ path: String, title: String? = nil) {
+        IssuecatUsage.lastScreen.value = path
         track("$pageview", path: path, props: title.map { ["title": $0] })
         NotificationCenter.default.post(name: IssuecatUsage.screenNotification, object: nil, userInfo: ["name": path])
     }
@@ -143,6 +204,7 @@ public final class IssuecatUsage: @unchecked Sendable {
         sessionId = UUID().uuidString
         deviceId = UUID().uuidString
         UserDefaults.standard.set(deviceId, forKey: Old.deviceKey)
+        DeviceKeychain.write(deviceId)
     }
 
     /// 상담창 SDK가 이 실행에서 시험 표시를 켰나(지난 실행에 적힌 것은 안 집습니다 — pid로 가름)
@@ -180,6 +242,7 @@ public final class IssuecatUsage: @unchecked Sendable {
                 "e": batch,
             ]
             if self.test || IssuecatUsage.linkedTestOn() { body["test"] = true }
+            if let kind = IssuecatUsage.buildKind { body["pre"] = kind }
             var request = URLRequest(url: endpoint)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "content-type")
@@ -203,6 +266,43 @@ public final class IssuecatUsage: @unchecked Sendable {
                     finish.value?(status)
                 }
             }.resume()
+        }
+    }
+
+    /// 기기 번호를 두는 키체인 자리 — 이 기기에서만(ThisDeviceOnly, 백업·iCloud로 다른 기기에 안 감), 처음 잠금을 푼 뒤 읽힘(앱이 뒤에서 켜져도 읽힘)
+    private enum DeviceKeychain {
+        static var base: [String: Any] {
+            var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.issuecat.usage", kSecAttrAccount as String: "device"]
+            #if os(macOS)
+            q[kSecUseDataProtectionKeychain as String] = true   // 맥도 아이폰과 같은 키체인(허락 창 없음). 서명 권한이 없어 못 쓰면 UserDefaults 번호만 씁니다
+            #endif
+            return q
+        }
+        static func read() -> String? {
+            var q = base
+            q[kSecReturnData as String] = true
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            var out: CFTypeRef?
+            guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data, let v = String(data: data, encoding: .utf8), !v.isEmpty else { return nil }
+            return v
+        }
+        static func write(_ value: String) {
+            let data = Data(value.utf8)
+            let attrs: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+            if SecItemUpdate(base as CFDictionary, attrs as CFDictionary) == errSecItemNotFound {
+                SecItemAdd(base.merging(attrs) { $1 } as CFDictionary, nil)
+            }
+        }
+    }
+
+    /// 마지막 화면 이름(어느 스레드에서나 읽고 씀)
+    private static let lastScreen = LockedText()
+    private final class LockedText: @unchecked Sendable {
+        private let lock = NSLock()
+        private var text = ""
+        var value: String {
+            get { lock.lock(); defer { lock.unlock() }; return text }
+            set { lock.lock(); text = newValue; lock.unlock() }
         }
     }
 
@@ -230,3 +330,8 @@ extension IssuecatUsage {
     /// 앞 판 이름(cuelenUserNotification)으로 알림을 듣던 앱 코드가 그대로 돌게
     public static let cuelenUserNotification = Old.userNotification
 }
+
+/// 영수증 주소(appStoreReceiptURL)는 iOS 18에서 「앞으로 뺄 것」으로 표시됐지만 지금도 맞게 답한다 — 이 길로 읽어 앱 빌드에 경고가 안 뜨게 한다.
+/// (대신할 StoreKit 2 AppTransaction은 비동기이고 영수증이 없으면 App Store 로그인 창을 띄울 수 있어 쓰지 않는다)
+private protocol ReceiptURLReading { var appStoreReceiptURL: URL? { get } }
+extension Bundle: ReceiptURLReading {}
