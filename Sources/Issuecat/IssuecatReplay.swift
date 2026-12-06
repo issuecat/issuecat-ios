@@ -22,7 +22,7 @@ import SwiftUI
 public final class IssuecatReplay: NSObject, @unchecked Sendable {
     public static let shared = IssuecatReplay()
     /// 이 파일의 판 — 설정을 받을 때 서버에 알립니다(패키지는 패키지 판으로 찍습니다)
-    public static let sdkVersion = "1.5.0"
+    public static let sdkVersion = "1.5.1"
 
     /// 찍는 간격(초). 화면이 안 바뀌면 그 장은 안 보냅니다.
     public var interval: TimeInterval = 1
@@ -303,21 +303,70 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
         return mainCfg.show.contains(id) || mainCfg.show.contains("#" + id)
     }
 
-    /// 칠할 자리(창 좌표)
+    /// 뒤의 칸을 다 덮는 뷰: 투명도 없이 불투명한 바탕색을 칠하는 뷰(시트·전체 화면 모달의 바탕 등). 잣대는 실제로 칠하는 값 — 층 투명도 1, 층 바탕색 알파 1
+    /// (뷰 바탕색을 따로 두면 그것도 알파 1). isOpaque는 그리기 힌트라 보지 않습니다 — iOS 시트 뷰는 흰 바탕인데 층 isOpaque가 false입니다.
+    /// 모양 마스크(layer.mask·maskView)가 있으면 모양 밖으로 뒤가 보이니 덮개로 치지 않습니다.
+    @MainActor private func covers(_ v: UIView) -> Bool {
+        let l = v.layer
+        guard l.opacity >= 1, l.mask == nil, let lb = l.backgroundColor, lb.alpha >= 1 else { return false }
+        if let bg = v.backgroundColor, bg.cgColor.alpha < 1 { return false }
+        return true
+    }
+    /// 돌거나 기울지 않은 변환(늘이기·옮기기만) — 그래야 둘러싼 사각형이 실제 덮는 자리와 같습니다
+    private static func straight(_ t: CATransform3D) -> Bool {
+        guard CATransform3DIsAffine(t) else { return false }
+        let a = CATransform3DGetAffineTransform(t)
+        return a.b == 0 && a.c == 0
+    }
+
+    /// 칠할 자리(창 좌표) — 뒤에서 앞 순서(그려지는 순서)로 돌며 칠할 칸과 덮는 뷰를 모으고, 앞에 놓인 뷰가 덮은 칸은 지웁니다.
+    /// 앞에 뜬 시트·전체 화면 모달이 덮은 아래 화면의 가림 칸이 시트 위에 찍히지 않게 합니다(Sentry SentryUIRedactBuilder의 clipOut과 같은 방식).
+    /// 덮개는 멈춰 있는 뷰만 칩니다: 자기나 위 뷰가 움직이는 중(애니메이션)이거나 돌거나 기울어 있으면 덮개로 치지 않습니다 —
+    /// 시트가 올라오는 동안 그림과 자리가 어긋나 아래 칸이 덜 가려지지 않게(그 짧은 동안은 앞 판처럼 더 칠합니다).
+    /// 자리는 모델 층으로 잽니다. 움직이는 중인 층(presentation)은 앱의 잘못된 애니메이션 값에서 ObjC 예외를 던질 수 있어(sentry-cocoa 이슈 7810번) 읽지 않습니다.
     @MainActor private func maskRects(in window: UIWindow) -> [CGRect] {
-        var out: [CGRect] = []
-        var stack: [(UIView, Bool, Bool)] = [(window, false, false)]
-        while let (v, open, textOpen) = stack.popLast() {   // open: 앱 코드 show(그 안 모두) · textOpen: 거기에 운영 화면 「보일 곳」(글자만)
-            if v.isHidden || v.alpha < 0.01 { continue }
-            if isSecret(v) { out.append(v.convert(v.bounds, to: window)); continue }
+        var regions: [MkMaskRegion] = []
+        let full = window.bounds
+        // open: 앱 코드 show(그 안 모두) · textOpen: 거기에 운영 화면 「보일 곳」(글자만) · clip: 위 뷰가 잘라 내는 자리(clipsToBounds)
+        // solid: 위 뷰가 모두 투명도 없음 · steady: 위 뷰가 모두 멈춰 있고 돌거나 기울지 않음 · round: 잘라 내는 위 뷰의 가장 큰 둥근 모서리
+        func walk(_ v: UIView, clip: CGRect, round: CGFloat, solid: Bool, steady: Bool, open: Bool, textOpen: Bool) {
+            let moving = !(v.layer.animationKeys()?.isEmpty ?? true)
+            if v.isHidden || (v.alpha < 0.01 && !moving) { return }   // 흐려지며 사라지는 중이면 아직 보입니다
+            let frame = v.convert(v.bounds, to: window)
+            func mask(_ r: CGRect) { let c = r.intersection(clip); if !c.isNull, !c.isEmpty { regions.append(.mask(c)) } }
+            if isSecret(v) { mask(frame); return }
             let opened = open || shown.contains(v)
             let textOpened = opened || textOpen || remoteShown(v)
-            if mainMaskWeb && !opened && isWeb(v) { out.append(v.convert(v.bounds, to: window)); continue }
-            if mainCfg.strict && !textOpened && isText(v) { out.append(v.convert(v.bounds, to: window)); continue }
-            if mainCfg.strict && !textOpened { textLayers(v.layer, window: window, into: &out) }
-            stack.append(contentsOf: v.subviews.map { ($0, opened, textOpened) })
+            if mainMaskWeb && !opened && isWeb(v) { mask(frame); return }
+            if mainCfg.strict && !textOpened && isText(v) { mask(frame); return }
+            let solidHere = solid && v.alpha >= 1
+            let steadyHere = steady && !moving && IssuecatReplay.straight(v.layer.transform)
+            if solidHere && steadyHere && covers(v) {
+                // 둥근 모서리(자기 것이나 잘라 내는 위 뷰의 것 — 시트 윗모서리 등)는 모서리 틈으로 뒤가 보이니 모서리를 뺀 두 사각형만 덮개로 칩니다
+                let r = min(max(v.layer.cornerRadius, round), frame.width / 2, frame.height / 2)
+                if r <= 0, frame.intersection(clip).contains(full) { regions.removeAll() }   // 창 전체를 덮으면 앞서 모은 칸은 모두 가려졌습니다
+                else {
+                    for part in (r > 0 ? [frame.insetBy(dx: r, dy: 0), frame.insetBy(dx: 0, dy: r)] : [frame]) {
+                        let c = part.intersection(clip)
+                        if !c.isNull, !c.isEmpty { regions.append(.cover(c)) }
+                    }
+                }
+            }
+            let inner = v.clipsToBounds ? clip.intersection(frame) : clip
+            let innerRound = v.clipsToBounds ? max(round, v.layer.cornerRadius) : round
+            if !inner.isNull, !inner.isEmpty {
+                // 형제는 zPosition, 같으면 놓인 순서대로 그려집니다(Core Animation과 같은 순서)
+                let subs = v.subviews.enumerated().sorted { a, b in
+                    a.element.layer.zPosition == b.element.layer.zPosition ? a.offset < b.offset : a.element.layer.zPosition < b.element.layer.zPosition
+                }
+                let childSteady = steadyHere && CATransform3DIsIdentity(v.layer.sublayerTransform)
+                for (_, s) in subs { walk(s, clip: inner, round: innerRound, solid: solidHere, steady: childSteady, open: opened, textOpen: textOpened) }
+            }
+            // iOS 26 글자 층은 자식 뷰 앞에 그려질 수 있어 맨 앞으로 칩니다(덮개에 지워지지 않게)
+            if mainCfg.strict && !textOpened { var ls: [CGRect] = []; textLayers(v.layer, window: window, into: &ls); ls.forEach(mask) }
         }
-        return out
+        walk(window, clip: full, round: 0, solid: true, steady: true, open: false, textOpen: false)
+        return mkVisibleMasks(regions)
     }
 
     /// 화면 스레드에서 한 장. 앞 장과 같으면 안 보냅니다.
@@ -389,24 +438,36 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
         return !id.isEmpty && (mainCfg.show.contains(id) || mainCfg.show.contains("#" + id))
     }
 
-    /// 칠할 자리(root 좌표, 위가 0)
+    /// 칠할 자리(root 좌표, 위가 0) — 뒤에서 앞 순서로 돌며 앞에 놓인 불투명한 뷰(isOpaque)가 덮은 칸은 지웁니다(iOS와 같은 방식).
     @MainActor private func maskRects(in root: NSView) -> [CGRect] {
-        var out: [CGRect] = []
-        var stack: [(NSView, Bool, Bool)] = [(root, false, false)]
+        var regions: [MkMaskRegion] = []
+        let full = CGRect(origin: .zero, size: root.bounds.size)
         let flip = { (v: NSView) -> CGRect in
             let r = v.convert(v.bounds, to: root)
             return root.isFlipped ? r : CGRect(x: r.minX, y: root.bounds.height - r.maxY, width: r.width, height: r.height)
         }
-        while let (v, open, textOpen) = stack.popLast() {   // open: 앱 코드 show(그 안 모두) · textOpen: 거기에 운영 화면 「보일 곳」(글자만)
-            if v.isHidden || v.alphaValue < 0.01 { continue }
-            if isSecret(v) { out.append(flip(v)); continue }
+        func walk(_ v: NSView, clip: CGRect, solid: Bool, open: Bool, textOpen: Bool) {   // open: 앱 코드 show(그 안 모두) · textOpen: 거기에 운영 화면 「보일 곳」(글자만)
+            if v.isHidden || v.alphaValue < 0.01 { return }
+            let frame = flip(v)
+            func mask(_ r: CGRect) { let c = r.intersection(clip); if !c.isNull, !c.isEmpty { regions.append(.mask(c)) } }
+            if isSecret(v) { mask(frame); return }
             let opened = open || shown.contains(v)
             let textOpened = opened || textOpen || remoteShown(v)
-            if mainMaskWeb && !opened && isWeb(v) { out.append(flip(v)); continue }
-            if mainCfg.strict && !textOpened && isText(v) { out.append(flip(v)); continue }
-            stack.append(contentsOf: v.subviews.map { ($0, opened, textOpened) })
+            if mainMaskWeb && !opened && isWeb(v) { mask(frame); return }
+            if mainCfg.strict && !textOpened && isText(v) { mask(frame); return }
+            let solidHere = solid && v.alphaValue >= 1
+            if solidHere && v.isOpaque {
+                let c = frame.intersection(clip)
+                if c.contains(full) { regions.removeAll() }
+                else if !c.isNull, !c.isEmpty { regions.append(.cover(c)) }
+            }
+            let clips: Bool = { if #available(macOS 14.0, *) { return v.clipsToBounds }; return true }()   // macOS 14 앞은 늘 잘라 냅니다
+            let inner = clips ? clip.intersection(frame) : clip
+            if inner.isNull || inner.isEmpty { return }
+            for s in v.subviews { walk(s, clip: inner, solid: solidHere, open: opened, textOpen: textOpened) }   // 뒤에서 앞 순서
         }
-        return out
+        walk(root, clip: full, solid: true, open: false, textOpen: false)
+        return mkVisibleMasks(regions)
     }
 
     /// 화면 스레드에서 한 장(창 내용, 1점 = 1화소). 앞 장과 같으면 안 보냅니다.
@@ -581,6 +642,37 @@ public final class IssuecatReplay: NSObject, @unchecked Sendable {
             }
         }.resume()
     }
+}
+
+/// 칠할 칸 고르기의 한 줄 — 칠할 칸, 또는 그 뒤를 덮는 불투명한 뷰의 자리
+private enum MkMaskRegion { case mask(CGRect), cover(CGRect) }
+
+/// 뒤에서 앞 순서로 모은 줄을 앞에서부터 보며, 앞에 놓인 덮개가 가린 칸은 지우고 걸친 칸은 보이는 조각만 남깁니다.
+private func mkVisibleMasks(_ regions: [MkMaskRegion]) -> [CGRect] {
+    public var covers: [CGRect] = []
+    public var out: [CGRect] = []
+    for r in regions.reversed() {
+        switch r {
+        case .cover(let c): covers.append(c)
+        case .mask(let m):
+            var pieces = [m]
+            for c in covers where !pieces.isEmpty { pieces = pieces.flatMap { mkSubtract($0, c) } }
+            out += pieces.map { $0.integral }   // 소수점 가장자리가 반만 칠해져 비치지 않게 바깥 정수로
+        }
+    }
+    return out
+}
+
+/// 사각형 r에서 c와 겹친 곳을 뺀 조각(위·아래·왼·오른, 많아야 넷)
+private func mkSubtract(_ r: CGRect, _ c: CGRect) -> [CGRect] {
+    public let i = r.intersection(c)
+    if i.isNull || i.isEmpty { return [r] }
+    public var out: [CGRect] = []
+    if i.minY > r.minY { out.append(CGRect(x: r.minX, y: r.minY, width: r.width, height: i.minY - r.minY)) }
+    if i.maxY < r.maxY { out.append(CGRect(x: r.minX, y: i.maxY, width: r.width, height: r.maxY - i.maxY)) }
+    if i.minX > r.minX { out.append(CGRect(x: r.minX, y: i.minY, width: i.minX - r.minX, height: i.height)) }
+    if i.maxX < r.maxX { out.append(CGRect(x: i.maxX, y: i.minY, width: r.maxX - i.maxX, height: i.height)) }
+    return out
 }
 
 /// 값을 다른 스레드로 넘기는 상자 — 넘긴 뒤에는 받은 쪽에서만 씁니다(Swift 6 모드에서도 함수 꼴을 그대로 두려고)
