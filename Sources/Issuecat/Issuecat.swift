@@ -32,7 +32,7 @@ import UIKit
 import WebKit
 
 public enum Issuecat {
-    public static let version = "1.5.2"
+    public static let version = "1.5.3"
 
     // MARK: 공개 API
 
