@@ -22,7 +22,7 @@ import SwiftUI
 public final class IssuecatReplay: NSObject, @unchecked Sendable {
     public static let shared = IssuecatReplay()
     /// 이 파일의 판 — 설정을 받을 때 서버에 알립니다(패키지는 패키지 판으로 찍습니다)
-    public static let sdkVersion = "1.5.2"
+    public static let sdkVersion = "1.5.3"
 
     /// 찍는 간격(초). 화면이 안 바뀌면 그 장은 안 보냅니다.
     public var interval: TimeInterval = 1
@@ -649,8 +649,8 @@ private enum MkMaskRegion { case mask(CGRect), cover(CGRect) }
 
 /// 뒤에서 앞 순서로 모은 줄을 앞에서부터 보며, 앞에 놓인 덮개가 가린 칸은 지우고 걸친 칸은 보이는 조각만 남깁니다.
 private func mkVisibleMasks(_ regions: [MkMaskRegion]) -> [CGRect] {
-    public var covers: [CGRect] = []
-    public var out: [CGRect] = []
+    var covers: [CGRect] = []
+    var out: [CGRect] = []
     for r in regions.reversed() {
         switch r {
         case .cover(let c): covers.append(c)
@@ -665,9 +665,9 @@ private func mkVisibleMasks(_ regions: [MkMaskRegion]) -> [CGRect] {
 
 /// 사각형 r에서 c와 겹친 곳을 뺀 조각(위·아래·왼·오른, 많아야 넷)
 private func mkSubtract(_ r: CGRect, _ c: CGRect) -> [CGRect] {
-    public let i = r.intersection(c)
+    let i = r.intersection(c)
     if i.isNull || i.isEmpty { return [r] }
-    public var out: [CGRect] = []
+    var out: [CGRect] = []
     if i.minY > r.minY { out.append(CGRect(x: r.minX, y: r.minY, width: r.width, height: i.minY - r.minY)) }
     if i.maxY < r.maxY { out.append(CGRect(x: r.minX, y: i.maxY, width: r.width, height: r.maxY - i.maxY)) }
     if i.minX > r.minX { out.append(CGRect(x: r.minX, y: i.minY, width: i.minX - r.minX, height: i.height)) }
